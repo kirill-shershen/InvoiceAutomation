@@ -40,7 +40,7 @@ class AuthResponse(BaseModel):
 
 def _make_token(contractor_id: int) -> str:
     exp = datetime.now(timezone.utc) + timedelta(days=settings.jwt_expiry_days)
-    return jwt.encode({"sub": contractor_id, "exp": exp}, settings.jwt_secret, algorithm="HS256")
+    return jwt.encode({"sub": str(contractor_id), "exp": exp}, settings.jwt_secret, algorithm="HS256")
 
 
 @router.post("/signup", response_model=AuthResponse, status_code=201)
@@ -81,7 +81,7 @@ async def get_current_contractor(
         payload = jwt.decode(creds.credentials, settings.jwt_secret, algorithms=["HS256"])
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid token")
-    contractor = await db.get(Contractor, payload["sub"])
+    contractor = await db.get(Contractor, int(payload["sub"]))
     if not contractor:
         raise HTTPException(401, "Invalid token")
     return contractor
