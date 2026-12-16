@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     from_email: str = "noreply@example.com"
     upload_dir: str = "uploads"
+    jwt_secret: str
+    jwt_expiry_days: int = 7
 
     model_config = {"env_prefix": "APP_"}
 
