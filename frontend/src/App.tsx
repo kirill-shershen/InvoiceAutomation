@@ -105,11 +105,20 @@ function Login() {
   );
 }
 
+interface ExtractionData {
+  id: number;
+  document_id: number;
+  status: string;
+  extracted_data: Record<string, unknown> | null;
+  created_at: string;
+}
+
 interface Doc {
   id: number;
   filename: string;
   content_type: string;
   uploaded_at: string;
+  extraction_status: string | null;
 }
 
 const ACCEPTED_TYPES = new Set([
@@ -124,6 +133,8 @@ function Home() {
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [extracting, setExtracting] = useState<number | null>(null);
+  const [viewExtraction, setViewExtraction] = useState<ExtractionData | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const headers = useCallback(
@@ -165,6 +176,41 @@ function Home() {
       setError(e instanceof Error ? e.message : "Upload failed");
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function extractDoc(docId: number) {
+    setError("");
+    setExtracting(docId);
+    try {
+      const res = await fetch(`/api/documents/${docId}/extract`, {
+        method: "POST",
+        headers: headers(),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Extraction failed (${res.status})`);
+      }
+      setDocs((prev) =>
+        prev.map((d) => (d.id === docId ? { ...d, extraction_status: "pending" } : d)),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Extraction failed");
+    } finally {
+      setExtracting(null);
+    }
+  }
+
+  async function showExtraction(docId: number) {
+    if (viewExtraction?.document_id === docId) {
+      setViewExtraction(null);
+      return;
+    }
+    const res = await fetch(`/api/documents/${docId}/extraction`, {
+      headers: headers(),
+    });
+    if (res.ok) {
+      setViewExtraction(await res.json());
     }
   }
 
@@ -217,6 +263,7 @@ function Home() {
               <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Filename</th>
               <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Type</th>
               <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Uploaded</th>
+              <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Extraction</th>
             </tr>
           </thead>
           <tbody>
@@ -227,10 +274,84 @@ function Home() {
                 <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>
                   {new Date(d.uploaded_at).toLocaleString()}
                 </td>
+                <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>
+                  {extracting === d.id ? (
+                    <span>Extracting…</span>
+                  ) : d.extraction_status === "pending" ? (
+                    <button onClick={() => showExtraction(d.id)}>
+                      {viewExtraction?.document_id === d.id ? "Hide" : "View"} extraction
+                    </button>
+                  ) : d.extraction_status === "failed" ? (
+                    <span style={{ color: "red" }}>Failed</span>
+                  ) : (
+                    <button onClick={() => extractDoc(d.id)}>Extract</button>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
+      )}
+
+      {viewExtraction?.extracted_data && (
+        <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
+          <h3>Extracted data</h3>
+          {viewExtraction.extracted_data.customer && (
+            <div>
+              <h4>Customer</h4>
+              <p>
+                {(viewExtraction.extracted_data.customer as Record<string, string>).name}
+                {" — "}
+                {(viewExtraction.extracted_data.customer as Record<string, string>).email}
+              </p>
+              <p>{(viewExtraction.extracted_data.customer as Record<string, string>).address}</p>
+            </div>
+          )}
+          {viewExtraction.extracted_data.sender && (
+            <div>
+              <h4>Sender</h4>
+              <p>
+                {(viewExtraction.extracted_data.sender as Record<string, string>).name}
+                {" — "}
+                {(viewExtraction.extracted_data.sender as Record<string, string>).email}
+              </p>
+            </div>
+          )}
+          {Array.isArray(viewExtraction.extracted_data.line_items) && (
+            <div>
+              <h4>Line items</h4>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr>
+                    <th style={{ textAlign: "left", padding: 4, borderBottom: "1px solid #ccc" }}>Description</th>
+                    <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Qty</th>
+                    <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Unit price</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(viewExtraction.extracted_data.line_items as Array<Record<string, unknown>>).map(
+                    (item, i) => (
+                      <tr key={i}>
+                        <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>{String(item.description)}</td>
+                        <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>{String(item.quantity)}</td>
+                        <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>{String(item.unit_price)}</td>
+                      </tr>
+                    ),
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {viewExtraction.extracted_data.payment_terms && (
+            <p><strong>Payment terms:</strong> {String(viewExtraction.extracted_data.payment_terms)}</p>
+          )}
+          {viewExtraction.extracted_data.currency && (
+            <p><strong>Currency:</strong> {String(viewExtraction.extracted_data.currency)}</p>
+          )}
+          {viewExtraction.extracted_data.contract_reference && (
+            <p><strong>Contract ref:</strong> {String(viewExtraction.extracted_data.contract_reference)}</p>
+          )}
+        </div>
       )}
     </div>
   );

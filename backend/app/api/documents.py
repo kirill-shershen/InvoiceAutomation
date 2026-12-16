@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import get_current_contractor
 from app.config import settings
 from app.database import get_db
-from app.models import Contractor, Document
+from app.models import Contractor, Document, Extraction
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
@@ -25,6 +25,7 @@ class DocumentOut(BaseModel):
     filename: str
     content_type: str
     uploaded_at: datetime
+    extraction_status: str | None = None
 
 
 @router.post("/upload", response_model=DocumentOut, status_code=201)
@@ -72,8 +73,11 @@ async def list_documents(
     contractor: Contractor = Depends(get_current_contractor),
     db: AsyncSession = Depends(get_db),
 ):
+    from sqlalchemy.orm import selectinload
+
     result = await db.execute(
         select(Document)
+        .options(selectinload(Document.extraction))
         .where(Document.contractor_id == contractor.id)
         .order_by(Document.uploaded_at.desc())
     )
@@ -83,6 +87,7 @@ async def list_documents(
             filename=d.filename,
             content_type=d.content_type,
             uploaded_at=d.uploaded_at,
+            extraction_status=d.extraction.status.value if d.extraction else None,
         )
         for d in result.scalars()
     ]
