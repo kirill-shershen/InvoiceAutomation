@@ -16,6 +16,7 @@ services:
       - "8000:8000"
     environment:
       APP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/invoiceautomation
+      APP_JWT_SECRET: ${APP_JWT_SECRET:-dev-secret-change-in-production}
     depends_on:
       - db
 

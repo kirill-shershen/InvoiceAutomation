@@ -144,10 +144,13 @@ function Home() {
 
   useEffect(() => {
     fetch("/api/documents", { headers: headers() })
-      .then((r) => r.json())
+      .then((r) => {
+        if (r.status === 401) { logout(); return []; }
+        return r.json();
+      })
       .then(setDocs)
       .catch(() => {});
-  }, [headers]);
+  }, [headers, logout]);
 
   async function upload(file: File) {
     setError("");
