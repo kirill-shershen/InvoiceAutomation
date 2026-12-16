@@ -11,6 +11,8 @@ dependencies = [
     "pydantic-settings>=2.6,<3",
     "python-multipart>=0.0.12",
     "apscheduler>=3.10,<4",
+    "passlib[bcrypt]>=1.7,<2",
+    "pyjwt>=2.9,<3",
 ]
 
 [tool.setuptools.packages.find]
