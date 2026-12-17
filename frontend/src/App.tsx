@@ -122,6 +122,35 @@ interface Doc {
   extraction_status: string | null;
 }
 
+interface InvoiceListItem {
+  id: number;
+  invoice_number: string;
+  customer_name: string;
+  status: string;
+  total_amount: number;
+  issue_date: string;
+  due_date: string;
+  created_at: string;
+}
+
+interface CustomerOption {
+  id: number;
+  name: string;
+  email: string;
+}
+
+interface TemplateOption {
+  id: number;
+  name: string;
+  static_fields: Record<string, unknown>;
+}
+
+interface LineItemDraft {
+  description: string;
+  quantity: string;
+  unit_price: string;
+}
+
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"];
 
 function FieldInput({
@@ -283,10 +312,31 @@ function Home() {
   const [approving, setApproving] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const [invoices, setInvoices] = useState<InvoiceListItem[]>([]);
+  const [showInvoiceForm, setShowInvoiceForm] = useState(false);
+  const [customers, setCustomers] = useState<CustomerOption[]>([]);
+  const [templates, setTemplates] = useState<TemplateOption[]>([]);
+  const [invCustomerId, setInvCustomerId] = useState("");
+  const [invTemplateId, setInvTemplateId] = useState("");
+  const [invLineItems, setInvLineItems] = useState<LineItemDraft[]>([{ description: "", quantity: "1", unit_price: "" }]);
+  const [invBillingStart, setInvBillingStart] = useState("");
+  const [invBillingEnd, setInvBillingEnd] = useState("");
+  const [invDueDate, setInvDueDate] = useState("");
+  const [invCurrency, setInvCurrency] = useState("USD");
+  const [invNotes, setInvNotes] = useState("");
+  const [creatingInvoice, setCreatingInvoice] = useState(false);
+
   const headers = useCallback(
     () => ({ Authorization: `Bearer ${token}` }),
     [token],
   );
+
+  const loadInvoices = useCallback(() => {
+    fetch("/api/invoices", { headers: headers() })
+      .then((r) => r.ok ? r.json() : [])
+      .then(setInvoices)
+      .catch(() => {});
+  }, [headers]);
 
   useEffect(() => {
     fetch("/api/documents", { headers: headers() })
@@ -296,7 +346,8 @@ function Home() {
       })
       .then(setDocs)
       .catch(() => {});
-  }, [headers, logout]);
+    loadInvoices();
+  }, [headers, logout, loadInvoices]);
 
   async function upload(file: File) {
     setError("");
@@ -416,6 +467,82 @@ function Home() {
     }
   }
 
+  async function openInvoiceForm() {
+    setShowInvoiceForm(true);
+    setError("");
+    try {
+      const res = await fetch("/api/customers", { headers: headers() });
+      if (res.ok) setCustomers(await res.json());
+    } catch {}
+  }
+
+  async function onCustomerChange(customerId: string) {
+    setInvCustomerId(customerId);
+    setInvTemplateId("");
+    setTemplates([]);
+    if (!customerId) return;
+    try {
+      const res = await fetch(`/api/templates?customer_id=${customerId}`, { headers: headers() });
+      if (res.ok) setTemplates(await res.json());
+    } catch {}
+  }
+
+  function updateLineItem(index: number, field: keyof LineItemDraft, value: string) {
+    setInvLineItems((prev) => prev.map((li, i) => i === index ? { ...li, [field]: value } : li));
+  }
+
+  function resetInvoiceForm() {
+    setShowInvoiceForm(false);
+    setInvCustomerId("");
+    setInvTemplateId("");
+    setInvLineItems([{ description: "", quantity: "1", unit_price: "" }]);
+    setInvBillingStart("");
+    setInvBillingEnd("");
+    setInvDueDate("");
+    setInvCurrency("USD");
+    setInvNotes("");
+  }
+
+  async function createInvoice() {
+    setError("");
+    if (!invCustomerId || !invDueDate) {
+      setError("Customer and due date are required");
+      return;
+    }
+    setCreatingInvoice(true);
+    try {
+      const res = await fetch("/api/invoices", {
+        method: "POST",
+        headers: { ...headers(), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customer_id: Number(invCustomerId),
+          template_id: invTemplateId ? Number(invTemplateId) : null,
+          line_items: invLineItems.filter((li) => li.description).map((li) => ({
+            description: li.description,
+            quantity: Number(li.quantity) || 1,
+            unit_price: Number(li.unit_price) || 0,
+          })),
+          billing_period_start: invBillingStart || null,
+          billing_period_end: invBillingEnd || null,
+          issue_date: new Date().toISOString().slice(0, 10),
+          due_date: invDueDate,
+          currency: invCurrency,
+          notes: invNotes || null,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Create failed (${res.status})`);
+      }
+      resetInvoiceForm();
+      loadInvoices();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Create failed");
+    } finally {
+      setCreatingInvoice(false);
+    }
+  }
+
   function onDrop(e: DragEvent) {
     e.preventDefault();
     setDragging(false);
@@ -512,6 +639,143 @@ function Home() {
           onApprove={approveExtraction}
         />
       )}
+
+      <div style={{ marginTop: 32 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
+          <h2 style={{ margin: 0 }}>Invoices</h2>
+          <button onClick={openInvoiceForm}>New invoice</button>
+        </div>
+
+        {showInvoiceForm && (
+          <div style={{ padding: 16, border: "1px solid #ccc", borderRadius: 8, marginBottom: 24 }}>
+            <h3 style={{ marginTop: 0 }}>Create invoice</h3>
+
+            <div style={{ marginBottom: 8 }}>
+              <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Customer</label>
+              <select value={invCustomerId} onChange={(e) => onCustomerChange(e.target.value)} style={{ width: "100%", padding: 6 }}>
+                <option value="">Select customer…</option>
+                {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </div>
+
+            <div style={{ marginBottom: 8 }}>
+              <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Template</label>
+              <select value={invTemplateId} onChange={(e) => setInvTemplateId(e.target.value)} disabled={!invCustomerId} style={{ width: "100%", padding: 6 }}>
+                <option value="">No template</option>
+                {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select>
+            </div>
+
+            <h4>Line items</h4>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr>
+                  <th style={{ textAlign: "left", padding: 4, borderBottom: "1px solid #ccc" }}>Description</th>
+                  <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Qty</th>
+                  <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Unit price</th>
+                  <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Total</th>
+                  <th style={{ padding: 4, borderBottom: "1px solid #ccc" }}></th>
+                </tr>
+              </thead>
+              <tbody>
+                {invLineItems.map((li, i) => (
+                  <tr key={i}>
+                    <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
+                      <input value={li.description} onChange={(e) => updateLineItem(i, "description", e.target.value)} style={{ width: "100%" }} />
+                    </td>
+                    <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
+                      <input type="number" value={li.quantity} onChange={(e) => updateLineItem(i, "quantity", e.target.value)} style={{ width: 80, textAlign: "right" }} />
+                    </td>
+                    <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
+                      <input type="number" value={li.unit_price} onChange={(e) => updateLineItem(i, "unit_price", e.target.value)} style={{ width: 100, textAlign: "right" }} />
+                    </td>
+                    <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>
+                      {((Number(li.quantity) || 0) * (Number(li.unit_price) || 0)).toFixed(2)}
+                    </td>
+                    <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
+                      {invLineItems.length > 1 && (
+                        <button onClick={() => setInvLineItems((prev) => prev.filter((_, j) => j !== i))}>Remove</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <button onClick={() => setInvLineItems((prev) => [...prev, { description: "", quantity: "1", unit_price: "" }])} style={{ marginTop: 8 }}>
+              Add line item
+            </button>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 16 }}>
+              <div>
+                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Billing period start</label>
+                <input type="date" value={invBillingStart} onChange={(e) => setInvBillingStart(e.target.value)} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
+              </div>
+              <div>
+                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Billing period end</label>
+                <input type="date" value={invBillingEnd} onChange={(e) => setInvBillingEnd(e.target.value)} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
+              </div>
+              <div>
+                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Due date *</label>
+                <input type="date" value={invDueDate} onChange={(e) => setInvDueDate(e.target.value)} required style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
+              </div>
+              <div>
+                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Currency</label>
+                <input value={invCurrency} onChange={(e) => setInvCurrency(e.target.value)} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
+              </div>
+            </div>
+
+            <div style={{ marginTop: 12 }}>
+              <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Notes</label>
+              <textarea value={invNotes} onChange={(e) => setInvNotes(e.target.value)} rows={3} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
+            </div>
+
+            <div style={{ marginTop: 16, display: "flex", gap: 12 }}>
+              <button onClick={createInvoice} disabled={creatingInvoice} style={{ background: "#2563eb", color: "white", border: "none", padding: "8px 16px", borderRadius: 4, cursor: "pointer" }}>
+                {creatingInvoice ? "Creating…" : "Create invoice"}
+              </button>
+              <button onClick={resetInvoiceForm}>Cancel</button>
+            </div>
+          </div>
+        )}
+
+        {invoices.length > 0 && (
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Number</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Customer</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Status</th>
+                <th style={{ textAlign: "right", borderBottom: "1px solid #ccc", padding: 8 }}>Total</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Issue date</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Due date</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoices.map((inv) => (
+                <tr key={inv.id}>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.invoice_number}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.customer_name}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>
+                    <span style={{
+                      padding: "2px 10px",
+                      borderRadius: 12,
+                      fontSize: 13,
+                      fontWeight: 600,
+                      background: inv.status === "approved" ? "#dcfce7" : inv.status === "sent" ? "#dbeafe" : "#f3f4f6",
+                      color: inv.status === "approved" ? "#166534" : inv.status === "sent" ? "#1e40af" : "#374151",
+                    }}>
+                      {inv.status}
+                    </span>
+                  </td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee", textAlign: "right" }}>{Number(inv.total_amount).toFixed(2)}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.issue_date}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.due_date}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
     </div>
   );
 }
