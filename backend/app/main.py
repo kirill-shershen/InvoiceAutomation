@@ -5,8 +5,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
+from app.api.customers import router as customers_router
 from app.api.documents import router as documents_router
 from app.api.extraction import router as extraction_router
+from app.api.invoices import router as invoices_router
 from app.api.routes import router
 
 
@@ -27,5 +29,7 @@ app.add_middleware(
 
 app.include_router(router)
 app.include_router(auth_router)
+app.include_router(customers_router)
 app.include_router(documents_router)
 app.include_router(extraction_router)
+app.include_router(invoices_router)
