@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth import get_current_contractor
 from app.config import settings
 from app.database import get_db
-from app.models import Contractor, Document, Extraction, ExtractionStatus
+from app.models import Contractor, Customer, Document, Extraction, ExtractionStatus, Template
 
 router = APIRouter(prefix="/api/documents", tags=["extraction"])
 
@@ -38,11 +38,16 @@ Document text:
 """
 
 
+class ExtractionUpdate(BaseModel):
+    extracted_data: dict
+
+
 class ExtractionOut(BaseModel):
     id: int
     document_id: int
     status: str
     extracted_data: dict | None
+    approved_at: datetime | None = None
     created_at: datetime
 
 
@@ -127,21 +132,23 @@ async def extract_document(
     db.add(extraction)
     await db.commit()
     await db.refresh(extraction)
+    return _extraction_out(extraction)
+
+
+def _extraction_out(extraction: Extraction) -> ExtractionOut:
     return ExtractionOut(
         id=extraction.id,
         document_id=extraction.document_id,
         status=extraction.status.value,
         extracted_data=extraction.extracted_data,
+        approved_at=extraction.approved_at,
         created_at=extraction.created_at,
     )
 
 
-@router.get("/{document_id}/extraction", response_model=ExtractionOut)
-async def get_extraction(
-    document_id: int,
-    contractor: Contractor = Depends(get_current_contractor),
-    db: AsyncSession = Depends(get_db),
-):
+async def _get_owned_extraction(
+    document_id: int, contractor: Contractor, db: AsyncSession
+) -> Extraction:
     doc = await db.scalar(
         select(Document).where(
             Document.id == document_id,
@@ -150,17 +157,101 @@ async def get_extraction(
     )
     if not doc:
         raise HTTPException(404, "Document not found")
-
     extraction = await db.scalar(
         select(Extraction).where(Extraction.document_id == document_id)
     )
     if not extraction:
         raise HTTPException(404, "Extraction not found")
+    return extraction
 
-    return ExtractionOut(
-        id=extraction.id,
-        document_id=extraction.document_id,
-        status=extraction.status.value,
-        extracted_data=extraction.extracted_data,
-        created_at=extraction.created_at,
+
+@router.get("/{document_id}/extraction", response_model=ExtractionOut)
+async def get_extraction(
+    document_id: int,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    extraction = await _get_owned_extraction(document_id, contractor, db)
+    return _extraction_out(extraction)
+
+
+@router.put("/{document_id}/extraction", response_model=ExtractionOut)
+async def update_extraction(
+    document_id: int,
+    body: ExtractionUpdate,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    extraction = await _get_owned_extraction(document_id, contractor, db)
+    if extraction.status != ExtractionStatus.PENDING:
+        raise HTTPException(409, "Extraction already approved")
+    extraction.extracted_data = body.extracted_data
+    await db.commit()
+    await db.refresh(extraction)
+    return _extraction_out(extraction)
+
+
+class ApproveOut(BaseModel):
+    extraction: ExtractionOut
+    customer_id: int
+    template_id: int
+
+
+@router.post("/{document_id}/extraction/approve", response_model=ApproveOut)
+async def approve_extraction(
+    document_id: int,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    extraction = await _get_owned_extraction(document_id, contractor, db)
+    if extraction.status != ExtractionStatus.PENDING:
+        raise HTTPException(409, "Extraction is not pending")
+
+    data = extraction.extracted_data or {}
+    customer_data = data.get("customer") or {}
+    customer_name = customer_data.get("name")
+    if not customer_name:
+        raise HTTPException(422, "Customer name is required")
+
+    existing_customer = await db.scalar(
+        select(Customer).where(
+            Customer.contractor_id == contractor.id,
+            Customer.name == customer_name,
+        )
+    )
+    if existing_customer:
+        customer = existing_customer
+    else:
+        customer = Customer(
+            contractor_id=contractor.id,
+            name=customer_name,
+            email=customer_data.get("email", ""),
+            address=customer_data.get("address"),
+        )
+        db.add(customer)
+        await db.flush()
+
+    static_fields = {}
+    for key in ("sender", "customer", "payment_terms", "bank_details", "contract_reference"):
+        if key in data:
+            static_fields[key] = data[key]
+
+    template = Template(
+        customer_id=customer.id,
+        name=data.get("service_description", "Untitled"),
+        static_fields=static_fields,
+    )
+    db.add(template)
+
+    extraction.status = ExtractionStatus.APPROVED
+    extraction.approved_at = datetime.utcnow()
+
+    await db.commit()
+    await db.refresh(extraction)
+    await db.refresh(template)
+
+    return ApproveOut(
+        extraction=_extraction_out(extraction),
+        customer_id=customer.id,
+        template_id=template.id,
     )

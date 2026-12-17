@@ -110,6 +110,7 @@ interface ExtractionData {
   document_id: number;
   status: string;
   extracted_data: Record<string, unknown> | null;
+  approved_at: string | null;
   created_at: string;
 }
 
@@ -127,6 +128,152 @@ const ACCEPTED_TYPES = new Set([
 ]);
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"];
 
+function FieldInput({
+  label,
+  value,
+  readOnly,
+  highlight,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  readOnly: boolean;
+  highlight: boolean;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>{label}</label>
+      <input
+        value={value}
+        readOnly={readOnly}
+        onChange={(e) => onChange(e.target.value)}
+        style={{
+          width: "100%",
+          padding: 6,
+          border: `1px solid ${highlight ? "#f59e0b" : "#ccc"}`,
+          borderRadius: 4,
+          background: highlight ? "#fffbeb" : readOnly ? "#f5f5f5" : undefined,
+          boxSizing: "border-box",
+        }}
+      />
+    </div>
+  );
+}
+
+function ExtractionForm({
+  data,
+  readOnly,
+  status,
+  saving,
+  approving,
+  onChange,
+  onSave,
+  onApprove,
+}: {
+  data: Record<string, unknown>;
+  readOnly: boolean;
+  status: string;
+  saving: boolean;
+  approving: boolean;
+  onChange: (d: Record<string, unknown>) => void;
+  onSave: () => void;
+  onApprove: () => void;
+}) {
+  const customer = (data.customer ?? {}) as Record<string, string>;
+  const sender = (data.sender ?? {}) as Record<string, string>;
+  const lineItems = (Array.isArray(data.line_items) ? data.line_items : []) as Array<Record<string, unknown>>;
+
+  function updateNested(section: string, field: string, value: string) {
+    const current = ((data[section] as Record<string, unknown>) ?? {});
+    onChange({ ...data, [section]: { ...current, [field]: value } });
+  }
+
+  function updateLineItem(index: number, field: string, value: string) {
+    const items = [...lineItems];
+    items[index] = { ...items[index], [field]: value };
+    onChange({ ...data, line_items: items });
+  }
+
+  function updateField(field: string, value: string) {
+    onChange({ ...data, [field]: value });
+  }
+
+  const isNull = (v: unknown) => v === null || v === undefined || v === "";
+
+  return (
+    <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
+        <h3 style={{ margin: 0 }}>Extracted data</h3>
+        {status === "approved" && (
+          <span style={{ background: "#dcfce7", color: "#166534", padding: "2px 10px", borderRadius: 12, fontWeight: 600, fontSize: 14 }}>
+            Approved
+          </span>
+        )}
+      </div>
+
+      <h4>Customer</h4>
+      <FieldInput label="Name" value={customer.name ?? ""} readOnly={readOnly} highlight={isNull(customer.name)} onChange={(v) => updateNested("customer", "name", v)} />
+      <FieldInput label="Email" value={customer.email ?? ""} readOnly={readOnly} highlight={isNull(customer.email)} onChange={(v) => updateNested("customer", "email", v)} />
+      <FieldInput label="Address" value={customer.address ?? ""} readOnly={readOnly} highlight={isNull(customer.address)} onChange={(v) => updateNested("customer", "address", v)} />
+
+      <h4>Sender</h4>
+      <FieldInput label="Name" value={sender.name ?? ""} readOnly={readOnly} highlight={isNull(sender.name)} onChange={(v) => updateNested("sender", "name", v)} />
+      <FieldInput label="Email" value={sender.email ?? ""} readOnly={readOnly} highlight={isNull(sender.email)} onChange={(v) => updateNested("sender", "email", v)} />
+      <FieldInput label="Address" value={sender.address ?? ""} readOnly={readOnly} highlight={isNull(sender.address)} onChange={(v) => updateNested("sender", "address", v)} />
+
+      <h4>Line items</h4>
+      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+        <thead>
+          <tr>
+            <th style={{ textAlign: "left", padding: 4, borderBottom: "1px solid #ccc" }}>Description</th>
+            <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Qty</th>
+            <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Unit price</th>
+          </tr>
+        </thead>
+        <tbody>
+          {lineItems.map((item, i) => (
+            <tr key={i}>
+              <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
+                {readOnly ? String(item.description ?? "") : (
+                  <input value={String(item.description ?? "")} onChange={(e) => updateLineItem(i, "description", e.target.value)} style={{ width: "100%" }} />
+                )}
+              </td>
+              <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>
+                {readOnly ? String(item.quantity ?? "") : (
+                  <input value={String(item.quantity ?? "")} onChange={(e) => updateLineItem(i, "quantity", e.target.value)} style={{ width: 80, textAlign: "right" }} />
+                )}
+              </td>
+              <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>
+                {readOnly ? String(item.unit_price ?? "") : (
+                  <input value={String(item.unit_price ?? "")} onChange={(e) => updateLineItem(i, "unit_price", e.target.value)} style={{ width: 100, textAlign: "right" }} />
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <div style={{ marginTop: 16 }}>
+        <FieldInput label="Payment terms" value={String(data.payment_terms ?? "")} readOnly={readOnly} highlight={isNull(data.payment_terms)} onChange={(v) => updateField("payment_terms", v)} />
+        <FieldInput label="Currency" value={String(data.currency ?? "")} readOnly={readOnly} highlight={isNull(data.currency)} onChange={(v) => updateField("currency", v)} />
+        <FieldInput label="Contract reference" value={String(data.contract_reference ?? "")} readOnly={readOnly} highlight={isNull(data.contract_reference)} onChange={(v) => updateField("contract_reference", v)} />
+      </div>
+
+      {!readOnly && (
+        <div style={{ marginTop: 16, display: "flex", gap: 12 }}>
+          <button onClick={onSave} disabled={saving}>
+            {saving ? "Saving…" : "Save edits"}
+          </button>
+          <button onClick={onApprove} disabled={approving} style={{ background: "#16a34a", color: "white", border: "none", padding: "8px 16px", borderRadius: 4, cursor: "pointer" }}>
+            {approving ? "Approving…" : "Approve"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Home() {
   const { contractor, token, logout } = useAuth();
   const [docs, setDocs] = useState<Doc[]>([]);
@@ -135,6 +282,9 @@ function Home() {
   const [uploading, setUploading] = useState(false);
   const [extracting, setExtracting] = useState<number | null>(null);
   const [viewExtraction, setViewExtraction] = useState<ExtractionData | null>(null);
+  const [editData, setEditData] = useState<Record<string, unknown> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [approving, setApproving] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const headers = useCallback(
@@ -207,13 +357,66 @@ function Home() {
   async function showExtraction(docId: number) {
     if (viewExtraction?.document_id === docId) {
       setViewExtraction(null);
+      setEditData(null);
       return;
     }
     const res = await fetch(`/api/documents/${docId}/extraction`, {
       headers: headers(),
     });
     if (res.ok) {
-      setViewExtraction(await res.json());
+      const ext: ExtractionData = await res.json();
+      setViewExtraction(ext);
+      setEditData(ext.status === "pending" ? structuredClone(ext.extracted_data) : null);
+    }
+  }
+
+  async function saveExtraction() {
+    if (!viewExtraction || !editData) return;
+    setSaving(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/documents/${viewExtraction.document_id}/extraction`, {
+        method: "PUT",
+        headers: { ...headers(), "Content-Type": "application/json" },
+        body: JSON.stringify({ extracted_data: editData }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Save failed (${res.status})`);
+      }
+      const updated: ExtractionData = await res.json();
+      setViewExtraction(updated);
+      setEditData(structuredClone(updated.extracted_data));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Save failed");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function approveExtraction() {
+    if (!viewExtraction) return;
+    setApproving(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/documents/${viewExtraction.document_id}/extraction/approve`, {
+        method: "POST",
+        headers: headers(),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Approve failed (${res.status})`);
+      }
+      const { extraction }: { extraction: ExtractionData } = await res.json();
+      setViewExtraction(extraction);
+      setEditData(null);
+      setDocs((prev) =>
+        prev.map((d) => (d.id === extraction.document_id ? { ...d, extraction_status: "approved" } : d)),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Approve failed");
+    } finally {
+      setApproving(false);
     }
   }
 
@@ -280,10 +483,15 @@ function Home() {
                 <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>
                   {extracting === d.id ? (
                     <span>Extracting…</span>
-                  ) : d.extraction_status === "pending" ? (
-                    <button onClick={() => showExtraction(d.id)}>
-                      {viewExtraction?.document_id === d.id ? "Hide" : "View"} extraction
-                    </button>
+                  ) : d.extraction_status === "pending" || d.extraction_status === "approved" ? (
+                    <>
+                      {d.extraction_status === "approved" && (
+                        <span style={{ color: "green", marginRight: 8, fontWeight: "bold" }}>Approved</span>
+                      )}
+                      <button onClick={() => showExtraction(d.id)}>
+                        {viewExtraction?.document_id === d.id ? "Hide" : "View"} extraction
+                      </button>
+                    </>
                   ) : d.extraction_status === "failed" ? (
                     <span style={{ color: "red" }}>Failed</span>
                   ) : (
@@ -297,64 +505,16 @@ function Home() {
       )}
 
       {viewExtraction?.extracted_data && (
-        <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
-          <h3>Extracted data</h3>
-          {viewExtraction.extracted_data.customer && (
-            <div>
-              <h4>Customer</h4>
-              <p>
-                {(viewExtraction.extracted_data.customer as Record<string, string>).name}
-                {" — "}
-                {(viewExtraction.extracted_data.customer as Record<string, string>).email}
-              </p>
-              <p>{(viewExtraction.extracted_data.customer as Record<string, string>).address}</p>
-            </div>
-          )}
-          {viewExtraction.extracted_data.sender && (
-            <div>
-              <h4>Sender</h4>
-              <p>
-                {(viewExtraction.extracted_data.sender as Record<string, string>).name}
-                {" — "}
-                {(viewExtraction.extracted_data.sender as Record<string, string>).email}
-              </p>
-            </div>
-          )}
-          {Array.isArray(viewExtraction.extracted_data.line_items) && (
-            <div>
-              <h4>Line items</h4>
-              <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                <thead>
-                  <tr>
-                    <th style={{ textAlign: "left", padding: 4, borderBottom: "1px solid #ccc" }}>Description</th>
-                    <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Qty</th>
-                    <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Unit price</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(viewExtraction.extracted_data.line_items as Array<Record<string, unknown>>).map(
-                    (item, i) => (
-                      <tr key={i}>
-                        <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>{String(item.description)}</td>
-                        <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>{String(item.quantity)}</td>
-                        <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>{String(item.unit_price)}</td>
-                      </tr>
-                    ),
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {viewExtraction.extracted_data.payment_terms && (
-            <p><strong>Payment terms:</strong> {String(viewExtraction.extracted_data.payment_terms)}</p>
-          )}
-          {viewExtraction.extracted_data.currency && (
-            <p><strong>Currency:</strong> {String(viewExtraction.extracted_data.currency)}</p>
-          )}
-          {viewExtraction.extracted_data.contract_reference && (
-            <p><strong>Contract ref:</strong> {String(viewExtraction.extracted_data.contract_reference)}</p>
-          )}
-        </div>
+        <ExtractionForm
+          data={viewExtraction.status === "pending" && editData ? editData : viewExtraction.extracted_data}
+          readOnly={viewExtraction.status !== "pending"}
+          status={viewExtraction.status}
+          saving={saving}
+          approving={approving}
+          onChange={setEditData}
+          onSave={saveExtraction}
+          onApprove={approveExtraction}
+        />
       )}
     </div>
   );
