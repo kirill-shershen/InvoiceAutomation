@@ -4,19 +4,26 @@ from datetime import datetime
 
 from app.database import get_db
 from app.main import app
-from app.models import Contractor, Document, Extraction, ExtractionStatus
+from app.models import Contractor, Customer, Document, Extraction, ExtractionStatus, Template
 
 
 class FakeSession:
     def __init__(self):
         self._docs: dict[int, Document] = {}
         self._extractions: dict[int, Extraction] = {}
+        self._customers: dict[int, Customer] = {}
+        self._templates: dict[int, Template] = {}
         self._contractor: Contractor | None = None
-        self._next_id = 1
+        self._next_id = 100
         self._last_added = None
 
     async def scalar(self, stmt):
         compiled = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+        if "customers" in compiled:
+            for c in self._customers.values():
+                if str(c.contractor_id) in compiled:
+                    return c
+            return None
         if "extractions" in compiled:
             for e in self._extractions.values():
                 if str(e.document_id) in compiled:
@@ -42,8 +49,15 @@ class FakeSession:
         self._last_added = obj
         if isinstance(obj, Extraction):
             self._extractions[obj.id] = obj
+        elif isinstance(obj, Customer):
+            self._customers[obj.id] = obj
+        elif isinstance(obj, Template):
+            self._templates[obj.id] = obj
 
     async def commit(self):
+        pass
+
+    async def flush(self):
         pass
 
     async def refresh(self, obj):
@@ -164,3 +178,81 @@ async def test_get_extraction_success(client, _override_db):
     resp = await client.get("/api/documents/1/extraction", headers=_auth_headers())
     assert resp.status_code == 200
     assert resp.json()["extracted_data"]["customer"]["name"] == "Acme"
+    assert resp.json()["approved_at"] is None
+
+
+def _setup_pending_extraction(session):
+    _add_contractor(session)
+    doc = Document(id=1, contractor_id=1, filename="test.pdf",
+                   content_type="application/pdf", storage_path="1/test.pdf")
+    session._docs[1] = doc
+    ext = Extraction(
+        id=1, document_id=1, status=ExtractionStatus.PENDING,
+        extracted_data={"customer": {"name": "Acme", "email": "a@b.com"}, "sender": {"name": "Me"}, "service_description": "Consulting"},
+        created_at=datetime.utcnow(),
+    )
+    session._extractions[1] = ext
+    return ext
+
+
+@pytest.mark.asyncio
+async def test_update_extraction_success(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    resp = await client.put(
+        "/api/documents/1/extraction",
+        headers={**_auth_headers(), "Content-Type": "application/json"},
+        json={"extracted_data": {"customer": {"name": "Updated"}}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["extracted_data"]["customer"]["name"] == "Updated"
+
+
+@pytest.mark.asyncio
+async def test_update_extraction_already_approved(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    _override_db._extractions[1].status = ExtractionStatus.APPROVED
+    resp = await client.put(
+        "/api/documents/1/extraction",
+        headers={**_auth_headers(), "Content-Type": "application/json"},
+        json={"extracted_data": {"customer": {"name": "Updated"}}},
+    )
+    assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_approve_extraction_success(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    resp = await client.post("/api/documents/1/extraction/approve", headers=_auth_headers())
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["extraction"]["status"] == "approved"
+    assert body["extraction"]["approved_at"] is not None
+    assert body["customer_id"] is not None
+    assert body["template_id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_approve_extraction_missing_customer_name(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    _override_db._extractions[1].extracted_data = {"customer": {"name": None}}
+    resp = await client.post("/api/documents/1/extraction/approve", headers=_auth_headers())
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_approve_extraction_not_pending(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    _override_db._extractions[1].status = ExtractionStatus.APPROVED
+    resp = await client.post("/api/documents/1/extraction/approve", headers=_auth_headers())
+    assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_approve_extraction_reuses_existing_customer(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    existing = Customer(id=50, contractor_id=1, name="Acme", email="old@acme.com")
+    existing.created_at = datetime.utcnow()
+    _override_db._customers[50] = existing
+    resp = await client.post("/api/documents/1/extraction/approve", headers=_auth_headers())
+    assert resp.status_code == 200
+    assert resp.json()["customer_id"] == 50
