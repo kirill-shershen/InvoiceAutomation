@@ -1,7 +1,7 @@
 import enum
 from datetime import date, datetime
 
-from sqlalchemy import ForeignKey, String, Text, Numeric, Enum, UniqueConstraint
+from sqlalchemy import ForeignKey, String, Text, Numeric, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -70,8 +70,8 @@ class Extraction(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), unique=True)
-    status: Mapped[ExtractionStatus] = mapped_column(
-        Enum(ExtractionStatus), default=ExtractionStatus.PENDING
+    status: Mapped[str] = mapped_column(
+        String(20), default=ExtractionStatus.PENDING.value
     )
     extracted_data: Mapped[dict | None] = mapped_column(JSONB)
     approved_at: Mapped[datetime | None] = mapped_column()
@@ -106,8 +106,8 @@ class Invoice(Base):
     template_id: Mapped[int | None] = mapped_column(ForeignKey("templates.id"))
     recurring_schedule_id: Mapped[int | None] = mapped_column(ForeignKey("recurring_schedules.id"))
     invoice_number: Mapped[str] = mapped_column(String(50))
-    status: Mapped[InvoiceStatus] = mapped_column(
-        Enum(InvoiceStatus), default=InvoiceStatus.DRAFT
+    status: Mapped[str] = mapped_column(
+        String(20), default=InvoiceStatus.DRAFT.value
     )
     billing_period_start: Mapped[date | None] = mapped_column()
     billing_period_end: Mapped[date | None] = mapped_column()

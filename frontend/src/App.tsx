@@ -122,10 +122,6 @@ interface Doc {
   extraction_status: string | null;
 }
 
-const ACCEPTED_TYPES = new Set([
-  "application/pdf",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-]);
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"];
 
 function FieldInput({

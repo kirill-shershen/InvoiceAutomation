@@ -108,25 +108,27 @@ async def extract_document(
     try:
         client = anthropic.AsyncAnthropic(api_key=settings.llm_api_key)
         response = await client.messages.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-5-5",
             max_tokens=4096,
             messages=[{"role": "user", "content": EXTRACTION_PROMPT + text}],
         )
         data = _parse_json_response(response.content[0].text)
-    except Exception:
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
         extraction = Extraction(
             document_id=document_id,
-            status=ExtractionStatus.FAILED,
+            status=ExtractionStatus.FAILED.value,
             extracted_data=None,
         )
         db.add(extraction)
         await db.commit()
         await db.refresh(extraction)
-        raise HTTPException(502, "LLM extraction failed")
+        raise HTTPException(502, f"LLM extraction failed: {exc}")
 
     extraction = Extraction(
         document_id=document_id,
-        status=ExtractionStatus.PENDING,
+        status=ExtractionStatus.PENDING.value,
         extracted_data=data,
     )
     db.add(extraction)
@@ -139,7 +141,7 @@ def _extraction_out(extraction: Extraction) -> ExtractionOut:
     return ExtractionOut(
         id=extraction.id,
         document_id=extraction.document_id,
-        status=extraction.status.value,
+        status=extraction.status,
         extracted_data=extraction.extracted_data,
         approved_at=extraction.approved_at,
         created_at=extraction.created_at,
@@ -165,6 +167,7 @@ async def _get_owned_extraction(
     return extraction
 
 
+
 @router.get("/{document_id}/extraction", response_model=ExtractionOut)
 async def get_extraction(
     document_id: int,
@@ -183,7 +186,7 @@ async def update_extraction(
     db: AsyncSession = Depends(get_db),
 ):
     extraction = await _get_owned_extraction(document_id, contractor, db)
-    if extraction.status != ExtractionStatus.PENDING:
+    if extraction.status != ExtractionStatus.PENDING.value:
         raise HTTPException(409, "Extraction already approved")
     extraction.extracted_data = body.extracted_data
     await db.commit()
@@ -204,7 +207,7 @@ async def approve_extraction(
     db: AsyncSession = Depends(get_db),
 ):
     extraction = await _get_owned_extraction(document_id, contractor, db)
-    if extraction.status != ExtractionStatus.PENDING:
+    if extraction.status != ExtractionStatus.PENDING.value:
         raise HTTPException(409, "Extraction is not pending")
 
     data = extraction.extracted_data or {}
@@ -243,7 +246,7 @@ async def approve_extraction(
     )
     db.add(template)
 
-    extraction.status = ExtractionStatus.APPROVED
+    extraction.status = ExtractionStatus.APPROVED.value
     extraction.approved_at = datetime.utcnow()
 
     await db.commit()

@@ -87,7 +87,7 @@ async def list_documents(
             filename=d.filename,
             content_type=d.content_type,
             uploaded_at=d.uploaded_at,
-            extraction_status=d.extraction.status.value if d.extraction else None,
+            extraction_status=d.extraction.status if d.extraction else None,
         )
         for d in result.scalars()
     ]
