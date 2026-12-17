@@ -17,6 +17,9 @@ services:
     environment:
       APP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/invoiceautomation
       APP_JWT_SECRET: ${APP_JWT_SECRET:-dev-secret-change-in-production}
+      APP_LLM_API_KEY: ${APP_LLM_API_KEY}
+    volumes:
+      - uploads:/app/uploads
     depends_on:
       - db
 
@@ -29,3 +32,4 @@ services:
 
 volumes:
   pgdata:
+  uploads:
