@@ -211,10 +211,14 @@ async def approve_extraction(
         raise HTTPException(409, "Extraction is not pending")
 
     data = extraction.extracted_data or {}
-    customer_data = data.get("customer") or {}
+    customer_data = data.get("customer")
+    if not isinstance(customer_data, dict):
+        customer_data = {}
     customer_name = customer_data.get("name")
-    if not customer_name:
+    if not customer_name or not isinstance(customer_name, str):
         raise HTTPException(422, "Customer name is required")
+    if len(customer_name) > 255:
+        raise HTTPException(422, "Customer name is too long")
 
     existing_customer = await db.scalar(
         select(Customer).where(
@@ -228,7 +232,7 @@ async def approve_extraction(
         customer = Customer(
             contractor_id=contractor.id,
             name=customer_name,
-            email=customer_data.get("email", ""),
+            email=customer_data.get("email") or "",
             address=customer_data.get("address"),
         )
         db.add(customer)
@@ -241,7 +245,7 @@ async def approve_extraction(
 
     template = Template(
         customer_id=customer.id,
-        name=data.get("service_description", "Untitled"),
+        name=str(data.get("service_description") or "Untitled")[:255],
         static_fields=static_fields,
     )
     db.add(template)

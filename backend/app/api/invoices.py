@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.auth import get_current_contractor
 from app.database import get_db
-from app.models import Contractor, Customer, Invoice, InvoiceStatus, LineItem
+from app.models import Contractor, Customer, Invoice, InvoiceStatus, LineItem, Template
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
 
@@ -104,10 +104,32 @@ async def _get_owned_invoice(
         select(Invoice)
         .options(selectinload(Invoice.line_items), selectinload(Invoice.customer))
         .where(Invoice.id == invoice_id, Invoice.contractor_id == contractor.id)
+        .execution_options(populate_existing=True)
     )
     if not invoice:
         raise HTTPException(404, "Invoice not found")
     return invoice
+
+
+async def _check_refs(
+    customer_id: int, template_id: int | None, contractor: Contractor, db: AsyncSession
+) -> None:
+    customer = await db.scalar(
+        select(Customer).where(Customer.id == customer_id, Customer.contractor_id == contractor.id)
+    )
+    if not customer:
+        raise HTTPException(404, "Customer not found")
+    if template_id is None:
+        return
+    template = await db.scalar(
+        select(Template)
+        .join(Customer, Template.customer_id == Customer.id)
+        .where(Template.id == template_id, Customer.contractor_id == contractor.id)
+    )
+    if not template:
+        raise HTTPException(404, "Template not found")
+    if template.customer_id != customer_id:
+        raise HTTPException(422, "Template does not belong to the customer")
 
 
 def _invoice_out(inv: Invoice) -> InvoiceOut:
@@ -143,14 +165,7 @@ async def create_invoice(
     contractor: Contractor = Depends(get_current_contractor),
     db: AsyncSession = Depends(get_db),
 ):
-    customer = await db.scalar(
-        select(Customer).where(
-            Customer.id == body.customer_id,
-            Customer.contractor_id == contractor.id,
-        )
-    )
-    if not customer:
-        raise HTTPException(404, "Customer not found")
+    await _check_refs(body.customer_id, body.template_id, contractor, db)
 
     # ponytail: sequential counter, switch to a gapless sequence if concurrency matters
     count = await db.scalar(
@@ -236,6 +251,13 @@ async def update_invoice(
     invoice = await _get_owned_invoice(invoice_id, contractor, db)
     if invoice.status != InvoiceStatus.DRAFT:
         raise HTTPException(409, "Only draft invoices can be updated")
+
+    if body.customer_id is not None or body.template_id is not None:
+        await _check_refs(
+            body.customer_id if body.customer_id is not None else invoice.customer_id,
+            body.template_id if body.template_id is not None else invoice.template_id,
+            contractor, db,
+        )
 
     for field in ("customer_id", "template_id", "billing_period_start", "billing_period_end",
                   "issue_date", "due_date", "currency", "notes"):
