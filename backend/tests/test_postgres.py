@@ -4,18 +4,28 @@ import os
 import subprocess
 import sys
 import uuid
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import pool, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import selectinload
 
 from app.api.auth import _make_token
+from app.api.recurring_schedules import generate_due
 from app.database import get_db
 from app.main import app
 from app.models import (
-    Contractor, Customer, Document, Extraction, ExtractionStatus, Invoice, Template,
+    Contractor,
+    Customer,
+    Document,
+    Extraction,
+    ExtractionStatus,
+    Invoice,
+    Template,
 )
 
 URL = os.environ.get("APP_TEST_DATABASE_URL")
@@ -94,7 +104,7 @@ async def _draft(client, headers, customer_id):
 
 
 async def test_migration_static_fields_default(db):
-    assert (await db.scalar(text("SELECT version_num FROM alembic_version"))) == "0007"
+    assert (await db.scalar(text("SELECT version_num FROM alembic_version"))) == "0008"
     default = await db.scalar(text(
         "SELECT column_default FROM information_schema.columns "
         "WHERE table_name = 'templates' AND column_name = 'static_fields'"
@@ -224,3 +234,124 @@ async def test_draft_approve_send(client, db, tmp_path, monkeypatch):
     assert len(outbox) == 1
     row = await db.scalar(select(Invoice).where(Invoice.id == inv_id).execution_options(populate_existing=True))
     assert row.status == "sent" and row.sent_at is not None
+
+
+async def _recurring_source(client, db, headers, contractor, **overrides):
+    c = await _customer(db, contractor)
+    t = await _template(db, c)
+    body = {**_invoice_body(c.id, t.id), "billing_period_start": "2027-01-01",
+            "billing_period_end": "2027-01-31", "issue_date": "2027-02-01", "due_date": "2027-02-15",
+            "line_items": [{"description": "Retainer", "quantity": 2, "unit_price": 500}], **overrides}
+    resp = await client.post("/api/invoices", json=body, headers=headers)
+    assert resp.status_code == 201
+    return resp.json()["id"]
+
+
+async def test_create_recurring_schedule(client, db):
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a)
+    resp = await client.post("/api/recurring-schedules",
+                             json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)
+    assert resp.status_code == 201
+    s = resp.json()
+    assert s["next_run_at"] == "2027-03-01T00:00:00" and s["is_active"] and s["template_name"] == "T"
+    assert (await client.get(f"/api/invoices/{inv_id}", headers=ha)).json()["recurring_schedule_id"] == s["id"]
+    assert [x["id"] for x in (await client.get("/api/recurring-schedules", headers=ha)).json()] == [s["id"]]
+
+    again = await client.post("/api/recurring-schedules",
+                              json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)
+    assert again.status_code == 409
+
+    _, hb = await _contractor(db)
+    assert (await client.get("/api/recurring-schedules", headers=hb)).json() == []
+    assert (await client.patch(f"/api/recurring-schedules/{s['id']}", json={"is_active": False},
+                               headers=hb)).status_code == 404
+    assert (await client.post("/api/recurring-schedules", json={"invoice_id": inv_id, "interval_months": 1},
+                              headers=hb)).status_code == 404
+
+
+@pytest.mark.parametrize("overrides,interval,detail", [
+    ({"template_id": None}, 1, "Invoice has no template"),
+    ({"billing_period_start": None, "billing_period_end": None}, 1, "Invoice has no billing period"),
+    ({}, 13, None),
+])
+async def test_create_recurring_schedule_refused(client, db, overrides, interval, detail):
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a, **overrides)
+    resp = await client.post("/api/recurring-schedules",
+                             json={"invoice_id": inv_id, "interval_months": interval}, headers=ha)
+    assert resp.status_code == 422
+    if detail:
+        assert resp.json()["detail"] == detail
+
+
+async def _only_new_schedules_due(db):
+    # The module shares one database, so earlier tests' schedules would be due too.
+    await db.execute(text("UPDATE recurring_schedules SET is_active = false"))
+    await db.commit()
+
+
+async def test_generate_due_catches_up_once(client, db):
+    await _only_new_schedules_due(db)
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a)
+    s = (await client.post("/api/recurring-schedules",
+                           json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)).json()
+
+    engine = create_async_engine(URL, poolclass=pool.NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        assert await generate_due(sessions, datetime(2027, 2, 28)) == 0
+        # Two periods (Feb, Mar) are due by 2027-04-02.
+        assert await generate_due(sessions, datetime(2027, 4, 2)) == 2
+        assert await generate_due(sessions, datetime(2027, 4, 2)) == 0
+    finally:
+        await engine.dispose()
+
+    rows = list(await db.scalars(
+        select(Invoice).options(selectinload(Invoice.line_items))
+        .where(Invoice.recurring_schedule_id == s["id"]).order_by(Invoice.billing_period_start)
+        .execution_options(populate_existing=True)
+    ))
+    assert [(r.billing_period_start, r.billing_period_end, r.issue_date, r.due_date) for r in rows[1:]] == [
+        (date(2027, 2, 1), date(2027, 2, 28), date(2027, 3, 1), date(2027, 3, 15)),
+        (date(2027, 3, 1), date(2027, 3, 31), date(2027, 4, 1), date(2027, 4, 15)),
+    ]
+    assert [r.invoice_number for r in rows] == ["INV-0001", "INV-0002", "INV-0003"]
+    for r in rows[1:]:
+        assert r.status == "draft" and float(r.total_amount) == 1000
+        assert [(li.description, float(li.quantity), float(li.unit_price)) for li in r.line_items] == [
+            ("Retainer", 2, 500)]
+    resp = await client.get("/api/recurring-schedules", headers=ha)
+    assert resp.json()[0]["next_run_at"] == "2027-05-01T00:00:00"
+
+
+async def test_paused_schedule_generates_nothing(client, db):
+    await _only_new_schedules_due(db)
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a)
+    s = (await client.post("/api/recurring-schedules",
+                           json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)).json()
+    resp = await client.patch(f"/api/recurring-schedules/{s['id']}", json={"is_active": False}, headers=ha)
+    assert resp.status_code == 200 and resp.json()["is_active"] is False
+
+    engine = create_async_engine(URL, poolclass=pool.NullPool)
+    try:
+        assert await generate_due(async_sessionmaker(engine, expire_on_commit=False),
+                                  datetime(2027, 4, 2)) == 0
+    finally:
+        await engine.dispose()
+
+
+async def test_unique_invoice_per_schedule_period(client, db):
+
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a)
+    await client.post("/api/recurring-schedules", json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)
+    src = await db.scalar(select(Invoice).where(Invoice.id == inv_id).execution_options(populate_existing=True))
+    db.add(Invoice(contractor_id=a.id, customer_id=src.customer_id, recurring_schedule_id=src.recurring_schedule_id,
+                   invoice_number="DUP-1", billing_period_start=src.billing_period_start,
+                   issue_date=src.issue_date, due_date=src.due_date))
+    with pytest.raises(IntegrityError):
+        await db.commit()
+    await db.rollback()

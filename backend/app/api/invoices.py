@@ -67,6 +67,7 @@ class InvoiceOut(BaseModel):
     customer_id: int
     customer_name: str
     template_id: int | None
+    recurring_schedule_id: int | None
     status: str
     billing_period_start: date | None
     billing_period_end: date | None
@@ -84,6 +85,9 @@ class InvoiceListOut(BaseModel):
     id: int
     invoice_number: str
     customer_name: str
+    template_id: int | None
+    recurring_schedule_id: int | None
+    billing_period_end: date | None
     status: str
     total_amount: float
     issue_date: date
@@ -145,6 +149,14 @@ async def _check_refs(
         raise HTTPException(422, "Template does not belong to the customer")
 
 
+async def next_invoice_number(db: AsyncSession, contractor_id: int) -> str:
+    # ponytail: sequential counter, switch to a gapless sequence if concurrency matters
+    count = await db.scalar(
+        select(func.count()).select_from(Invoice).where(Invoice.contractor_id == contractor_id)
+    )
+    return f"INV-{(count or 0) + 1:04d}"
+
+
 def _invoice_out(inv: Invoice) -> InvoiceOut:
     return InvoiceOut(
         id=inv.id,
@@ -152,6 +164,7 @@ def _invoice_out(inv: Invoice) -> InvoiceOut:
         customer_id=inv.customer_id,
         customer_name=inv.customer.name,
         template_id=inv.template_id,
+        recurring_schedule_id=inv.recurring_schedule_id,
         status=inv.status.value if isinstance(inv.status, InvoiceStatus) else str(inv.status or "draft"),
         billing_period_start=inv.billing_period_start,
         billing_period_end=inv.billing_period_end,
@@ -181,11 +194,7 @@ async def create_invoice(
 ):
     await _check_refs(body.customer_id, body.template_id, contractor, db)
 
-    # ponytail: sequential counter, switch to a gapless sequence if concurrency matters
-    count = await db.scalar(
-        select(func.count()).select_from(Invoice).where(Invoice.contractor_id == contractor.id)
-    )
-    invoice_number = f"INV-{(count or 0) + 1:04d}"
+    invoice_number = await next_invoice_number(db, contractor.id)
 
     line_items, total = _build_line_items(body.line_items)
 
@@ -235,6 +244,9 @@ async def list_invoices(
             id=inv.id,
             invoice_number=inv.invoice_number,
             customer_name=inv.customer.name,
+            template_id=inv.template_id,
+            recurring_schedule_id=inv.recurring_schedule_id,
+            billing_period_end=inv.billing_period_end,
             status=inv.status.value if isinstance(inv.status, InvoiceStatus) else str(inv.status or "draft"),
             total_amount=float(inv.total_amount),
             issue_date=inv.issue_date,

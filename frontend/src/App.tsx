@@ -126,12 +126,24 @@ interface InvoiceListItem {
   id: number;
   invoice_number: string;
   customer_name: string;
+  template_id: number | null;
+  recurring_schedule_id: number | null;
+  billing_period_end: string | null;
   status: string;
   total_amount: number;
   issue_date: string;
   due_date: string;
   sent_at: string | null;
   created_at: string;
+}
+
+interface RecurringSchedule {
+  id: number;
+  customer_name: string;
+  template_name: string;
+  interval_months: number;
+  next_run_at: string | null;
+  is_active: boolean;
 }
 
 interface CustomerOption {
@@ -327,6 +339,7 @@ function Home() {
   const [invNotes, setInvNotes] = useState("");
   const [creatingInvoice, setCreatingInvoice] = useState(false);
   const [invoiceBusy, setInvoiceBusy] = useState<number | null>(null);
+  const [schedules, setSchedules] = useState<RecurringSchedule[]>([]);
 
   const headers = useCallback(
     () => ({ Authorization: `Bearer ${token}` }),
@@ -337,6 +350,10 @@ function Home() {
     fetch("/api/invoices", { headers: headers() })
       .then((r) => r.ok ? r.json() : [])
       .then(setInvoices)
+      .catch(() => {});
+    fetch("/api/recurring-schedules", { headers: headers() })
+      .then((r) => r.ok ? r.json() : [])
+      .then(setSchedules)
       .catch(() => {});
   }, [headers]);
 
@@ -559,6 +576,24 @@ function Home() {
       setError(e instanceof Error ? e.message : `${action} failed`);
     } finally {
       setInvoiceBusy(null);
+    }
+  }
+
+  async function scheduleRequest(url: string, method: string, body: object) {
+    setError("");
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: { ...headers(), "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(typeof err.detail === "string" ? err.detail : `Request failed (${res.status})`);
+      }
+      loadInvoices();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Request failed");
     }
   }
 
@@ -797,6 +832,7 @@ function Home() {
                       {inv.status}
                     </span>
                     {inv.sent_at && <span style={{ marginLeft: 8, fontSize: 13, color: "#6b7280" }}>{inv.sent_at.slice(0, 10)}</span>}
+                    {inv.recurring_schedule_id && <span style={{ marginLeft: 8, fontSize: 13, color: "#7c3aed" }}>Recurring</span>}
                   </td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee", textAlign: "right" }}>{Number(inv.total_amount).toFixed(2)}</td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.issue_date}</td>
@@ -813,6 +849,20 @@ function Home() {
                       </button>
                     )}
                     {inv.status !== "draft" && <button onClick={() => downloadPdf(inv)}>Download PDF</button>}
+                    {!inv.recurring_schedule_id && inv.template_id && inv.billing_period_end && (
+                      <select
+                        aria-label={`Repeat ${inv.invoice_number}`}
+                        value=""
+                        onChange={(e) => scheduleRequest("/api/recurring-schedules", "POST",
+                          { invoice_id: inv.id, interval_months: Number(e.target.value) })}
+                        style={{ marginLeft: 8 }}
+                      >
+                        <option value="" disabled>Repeat…</option>
+                        {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => (
+                          <option key={n} value={n}>Every {n === 1 ? "month" : `${n} months`}</option>
+                        ))}
+                      </select>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -820,6 +870,41 @@ function Home() {
           </table>
         )}
       </div>
+
+      {schedules.length > 0 && (
+        <div style={{ marginTop: 32 }}>
+          <h2>Recurring schedules</h2>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Customer</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Template</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Every</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Next draft</th>
+                <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Active</th>
+              </tr>
+            </thead>
+            <tbody>
+              {schedules.map((s) => (
+                <tr key={s.id}>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{s.customer_name}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{s.template_name}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{s.interval_months === 1 ? "month" : `${s.interval_months} months`}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{s.next_run_at?.slice(0, 10) ?? "—"}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>
+                    <input
+                      type="checkbox"
+                      aria-label={`Active: ${s.customer_name}, ${s.template_name}`}
+                      checked={s.is_active}
+                      onChange={(e) => scheduleRequest(`/api/recurring-schedules/${s.id}`, "PATCH", { is_active: e.target.checked })}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
