@@ -22,7 +22,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer, primary_key=True),
         sa.Column("customer_id", sa.Integer, sa.ForeignKey("customers.id"), nullable=False),
         sa.Column("name", sa.String(255), nullable=False),
-        sa.Column("static_fields", JSONB, nullable=False, server_default="'{}'"),
+        sa.Column("static_fields", JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
         sa.Column("created_at", sa.DateTime, nullable=False, server_default=sa.func.now()),
     )
 
