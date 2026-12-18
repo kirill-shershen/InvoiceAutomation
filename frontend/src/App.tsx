@@ -155,7 +155,11 @@ interface CustomerOption {
 interface TemplateOption {
   id: number;
   name: string;
-  static_fields: Record<string, unknown>;
+  static_fields: {
+    line_items?: { description: string; quantity: number; unit_price: number }[];
+    currency?: string;
+    [key: string]: unknown;
+  };
 }
 
 interface LineItemDraft {
@@ -338,6 +342,7 @@ function Home() {
   const [invCurrency, setInvCurrency] = useState("USD");
   const [invNotes, setInvNotes] = useState("");
   const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [editingInvoiceId, setEditingInvoiceId] = useState<number | null>(null);
   const [invoiceBusy, setInvoiceBusy] = useState<number | null>(null);
   const [schedules, setSchedules] = useState<RecurringSchedule[]>([]);
 
@@ -495,9 +500,7 @@ function Home() {
     } catch {}
   }
 
-  async function onCustomerChange(customerId: string) {
-    setInvCustomerId(customerId);
-    setInvTemplateId("");
+  async function loadTemplates(customerId: string) {
     setTemplates([]);
     if (!customerId) return;
     try {
@@ -506,12 +509,57 @@ function Home() {
     } catch {}
   }
 
+  function onCustomerChange(customerId: string) {
+    setInvCustomerId(customerId);
+    setInvTemplateId("");
+    loadTemplates(customerId);
+  }
+
+  function onTemplateChange(templateId: string) {
+    setInvTemplateId(templateId);
+    const fields = templates.find((t) => String(t.id) === templateId)?.static_fields;
+    if (fields?.line_items?.length) {
+      setInvLineItems(fields.line_items.map((li) => ({
+        description: li.description,
+        quantity: String(li.quantity),
+        unit_price: String(li.unit_price),
+      })));
+    }
+    if (fields?.currency) setInvCurrency(fields.currency);
+  }
+
+  async function editInvoice(id: number) {
+    setError("");
+    const res = await fetch(`/api/invoices/${id}`, { headers: headers() });
+    if (!res.ok) {
+      setError(`Could not load invoice (${res.status})`);
+      return;
+    }
+    const inv = await res.json();
+    await openInvoiceForm();
+    setEditingInvoiceId(id);
+    setInvCustomerId(String(inv.customer_id));
+    await loadTemplates(String(inv.customer_id));
+    setInvTemplateId(inv.template_id ? String(inv.template_id) : "");
+    setInvLineItems(inv.line_items.map((li: { description: string; quantity: number; unit_price: number }) => ({
+      description: li.description,
+      quantity: String(li.quantity),
+      unit_price: String(li.unit_price),
+    })));
+    setInvBillingStart(inv.billing_period_start ?? "");
+    setInvBillingEnd(inv.billing_period_end ?? "");
+    setInvDueDate(inv.due_date);
+    setInvCurrency(inv.currency);
+    setInvNotes(inv.notes ?? "");
+  }
+
   function updateLineItem(index: number, field: keyof LineItemDraft, value: string) {
     setInvLineItems((prev) => prev.map((li, i) => i === index ? { ...li, [field]: value } : li));
   }
 
   function resetInvoiceForm() {
     setShowInvoiceForm(false);
+    setEditingInvoiceId(null);
     setInvCustomerId("");
     setInvTemplateId("");
     setInvLineItems([{ description: "", quantity: "1", unit_price: "" }]);
@@ -530,8 +578,8 @@ function Home() {
     }
     setCreatingInvoice(true);
     try {
-      const res = await fetch("/api/invoices", {
-        method: "POST",
+      const res = await fetch(editingInvoiceId ? `/api/invoices/${editingInvoiceId}` : "/api/invoices", {
+        method: editingInvoiceId ? "PUT" : "POST",
         headers: { ...headers(), "Content-Type": "application/json" },
         body: JSON.stringify({
           customer_id: Number(invCustomerId),
@@ -543,7 +591,7 @@ function Home() {
           })),
           billing_period_start: invBillingStart || null,
           billing_period_end: invBillingEnd || null,
-          issue_date: new Date().toISOString().slice(0, 10),
+          ...(editingInvoiceId ? {} : { issue_date: new Date().toISOString().slice(0, 10) }),
           due_date: invDueDate,
           currency: invCurrency,
           notes: invNotes || null,
@@ -551,12 +599,12 @@ function Home() {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Create failed (${res.status})`);
+        throw new Error(err.detail || `Save failed (${res.status})`);
       }
       resetInvoiceForm();
       loadInvoices();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Create failed");
+      setError(e instanceof Error ? e.message : "Save failed");
     } finally {
       setCreatingInvoice(false);
     }
@@ -707,12 +755,12 @@ function Home() {
       <div style={{ marginTop: 32 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
           <h2 style={{ margin: 0 }}>Invoices</h2>
-          <button onClick={openInvoiceForm}>New invoice</button>
+          <button onClick={() => { resetInvoiceForm(); openInvoiceForm(); }}>New invoice</button>
         </div>
 
         {showInvoiceForm && (
           <div style={{ padding: 16, border: "1px solid #ccc", borderRadius: 8, marginBottom: 24 }}>
-            <h3 style={{ marginTop: 0 }}>Create invoice</h3>
+            <h3 style={{ marginTop: 0 }}>{editingInvoiceId ? "Edit invoice" : "Create invoice"}</h3>
 
             <div style={{ marginBottom: 8 }}>
               <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Customer</label>
@@ -724,7 +772,7 @@ function Home() {
 
             <div style={{ marginBottom: 8 }}>
               <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Template</label>
-              <select value={invTemplateId} onChange={(e) => setInvTemplateId(e.target.value)} disabled={!invCustomerId} style={{ width: "100%", padding: 6 }}>
+              <select value={invTemplateId} onChange={(e) => onTemplateChange(e.target.value)} disabled={!invCustomerId} style={{ width: "100%", padding: 6 }}>
                 <option value="">No template</option>
                 {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
@@ -765,9 +813,16 @@ function Home() {
                 ))}
               </tbody>
             </table>
-            <button onClick={() => setInvLineItems((prev) => [...prev, { description: "", quantity: "1", unit_price: "" }])} style={{ marginTop: 8 }}>
-              Add line item
-            </button>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
+              <button onClick={() => setInvLineItems((prev) => [...prev, { description: "", quantity: "1", unit_price: "" }])}>
+                Add line item
+              </button>
+              <strong>
+                Total: {invLineItems
+                  .reduce((sum, li) => sum + (Number(li.quantity) || 0) * (Number(li.unit_price) || 0), 0)
+                  .toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {invCurrency}
+              </strong>
+            </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 16 }}>
               <div>
@@ -795,7 +850,7 @@ function Home() {
 
             <div style={{ marginTop: 16, display: "flex", gap: 12 }}>
               <button onClick={createInvoice} disabled={creatingInvoice} style={{ background: "#2563eb", color: "white", border: "none", padding: "8px 16px", borderRadius: 4, cursor: "pointer" }}>
-                {creatingInvoice ? "Creating…" : "Create invoice"}
+                {creatingInvoice ? "Saving…" : editingInvoiceId ? "Save invoice" : "Create invoice"}
               </button>
               <button onClick={resetInvoiceForm}>Cancel</button>
             </div>
@@ -838,6 +893,9 @@ function Home() {
                   <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.issue_date}</td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.due_date}</td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee", textAlign: "right", whiteSpace: "nowrap" }}>
+                    {inv.status === "draft" && (
+                      <button onClick={() => editInvoice(inv.id)} style={{ marginRight: 8 }}>Edit</button>
+                    )}
                     {inv.status === "draft" && (
                       <button onClick={() => invoiceAction(inv.id, "approve")} disabled={invoiceBusy === inv.id}>
                         {invoiceBusy === inv.id ? "Approving…" : "Approve"}
