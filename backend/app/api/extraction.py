@@ -194,6 +194,28 @@ async def update_extraction(
     return _extraction_out(extraction)
 
 
+def _num(value, default: float) -> float:
+    try:
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def _template_line_items(items) -> list[dict]:
+    """Extracted line items as rows the invoice form can pre-fill."""
+    if not isinstance(items, list):
+        return []
+    return [
+        {
+            "description": str(item["description"]).strip(),
+            "quantity": _num(item.get("quantity"), 1),
+            "unit_price": _num(item.get("unit_price"), 0),
+        }
+        for item in items
+        if isinstance(item, dict) and str(item.get("description") or "").strip()
+    ]
+
+
 class ApproveOut(BaseModel):
     extraction: ExtractionOut
     customer_id: int
@@ -242,6 +264,10 @@ async def approve_extraction(
     for key in ("sender", "customer", "payment_terms", "bank_details", "contract_reference"):
         if key in data:
             static_fields[key] = data[key]
+    static_fields["line_items"] = _template_line_items(data.get("line_items"))
+    currency = data.get("currency")
+    if isinstance(currency, str) and len(currency.strip()) == 3:
+        static_fields["currency"] = currency.strip().upper()
 
     template = Template(
         customer_id=customer.id,

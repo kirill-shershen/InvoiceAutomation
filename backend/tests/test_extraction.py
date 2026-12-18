@@ -256,3 +256,26 @@ async def test_approve_extraction_reuses_existing_customer(client, _override_db)
     resp = await client.post("/api/documents/1/extraction/approve", headers=_auth_headers())
     assert resp.status_code == 200
     assert resp.json()["customer_id"] == 50
+
+
+@pytest.mark.asyncio
+async def test_approve_extraction_saves_line_items_and_currency(client, _override_db):
+    _setup_pending_extraction(_override_db)
+    _override_db._extractions[1].extracted_data = {
+        "customer": {"name": "Acme"},
+        "currency": "eur",
+        "line_items": [
+            {"description": "Consulting", "quantity": "10", "unit_price": "1,500.50"},
+            {"description": "Hosting", "quantity": None, "unit_price": "n/a"},
+            {"description": "  ", "quantity": 1, "unit_price": 5},
+            "junk",
+        ],
+    }
+    resp = await client.post("/api/documents/1/extraction/approve", headers=_auth_headers())
+    assert resp.status_code == 200
+    template = _override_db._templates[resp.json()["template_id"]]
+    assert template.static_fields["currency"] == "EUR"
+    assert template.static_fields["line_items"] == [
+        {"description": "Consulting", "quantity": 10.0, "unit_price": 1500.5},
+        {"description": "Hosting", "quantity": 1.0, "unit_price": 0.0},
+    ]
