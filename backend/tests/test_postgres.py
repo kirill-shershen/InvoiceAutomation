@@ -193,3 +193,34 @@ async def test_approve_bad_customer(client, db, customer):
     assert resp.status_code == 422
     status = await db.scalar(select(Extraction.status).where(Extraction.document_id == doc_id))
     assert status == ExtractionStatus.PENDING.value
+
+
+async def test_approve_pdf_send_of_foreign_invoice(client, db):
+    a, ha = await _contractor(db)
+    inv_id = await _draft(client, ha, (await _customer(db, a)).id)
+    _, hb = await _contractor(db)
+    for method, action in (("post", "approve"), ("get", "pdf"), ("post", "send")):
+        resp = await getattr(client, method)(f"/api/invoices/{inv_id}/{action}", headers=hb)
+        assert resp.status_code == 404
+
+
+async def test_draft_approve_send(client, db, tmp_path, monkeypatch):
+    from app.api import invoices
+    from app.config import settings
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    outbox = []
+    monkeypatch.setattr(invoices, "_smtp_send", outbox.append)
+
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    t = await _template(db, c)
+    resp = await client.post("/api/invoices", json=_invoice_body(c.id, t.id), headers=ha)
+    inv_id = resp.json()["id"]
+    assert (await client.post(f"/api/invoices/{inv_id}/approve", headers=ha)).json()["status"] == "approved"
+    assert (await client.get(f"/api/invoices/{inv_id}/pdf", headers=ha)).content.startswith(b"%PDF")
+    resp = await client.post(f"/api/invoices/{inv_id}/send", headers=ha)
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "sent"
+    assert len(outbox) == 1
+    row = await db.scalar(select(Invoice).where(Invoice.id == inv_id).execution_options(populate_existing=True))
+    assert row.status == "sent" and row.sent_at is not None

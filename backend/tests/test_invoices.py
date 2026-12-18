@@ -254,3 +254,141 @@ async def test_update_non_draft_invoice(client, _override_db):
         "notes": "Updated",
     })
     assert resp.status_code == 409
+
+
+def _invoice(session, cust, status=InvoiceStatus.DRAFT, template=None):
+    inv = Invoice(
+        id=50, contractor_id=1, customer_id=10, invoice_number="INV-0001",
+        status=status.value, issue_date=date(2026, 12, 17),
+        due_date=date(2027, 1, 17), total_amount=Decimal("1500.00"),
+        currency="USD", created_at=datetime.utcnow(),
+    )
+    inv.customer = cust
+    inv.template = template
+    inv.line_items = [LineItem(id=60, invoice_id=50, description="Consulting", quantity=Decimal("10"),
+                               unit_price=Decimal("150"), line_total=Decimal("1500"))]
+    session._invoices[50] = inv
+    return inv
+
+
+@pytest.fixture
+def uploads(tmp_path, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    return tmp_path
+
+
+@pytest.fixture
+def outbox(monkeypatch):
+    from app.api import invoices
+    sent = []
+    monkeypatch.setattr(invoices, "_smtp_send", sent.append)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_approve_renders_pdf(client, _override_db, uploads):
+    _, cust = _setup(_override_db)
+    t = Template(id=20, customer_id=10, name="T", static_fields={
+        "sender": {"name": "Alice Freelance", "email": "alice@x.com",
+                   "bank_details": {"iban": "DE001234"}},
+        "payment_terms": "Net 30",
+    })
+    inv = _invoice(_override_db, cust, template=t)
+    resp = await client.post("/api/invoices/50/approve", headers=_auth_headers())
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "approved"
+    assert inv.pdf_path == str(uploads / "invoices" / "50.pdf")
+
+    import pdfplumber
+    with pdfplumber.open(inv.pdf_path) as pdf:
+        text = pdf.pages[0].extract_text()
+    for expected in ("Invoice INV-0001", "Alice Freelance", "Acme Corp", "Consulting",
+                     "Total: 1,500.00 USD", "Iban: DE001234", "Terms: Net 30"):
+        assert expected in text
+
+
+@pytest.mark.asyncio
+async def test_approve_non_draft(client, _override_db, uploads):
+    _, cust = _setup(_override_db)
+    _invoice(_override_db, cust, status=InvoiceStatus.APPROVED)
+    resp = await client.post("/api/invoices/50/approve", headers=_auth_headers())
+    assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_pdf_of_draft(client, _override_db):
+    _, cust = _setup(_override_db)
+    _invoice(_override_db, cust)
+    resp = await client.get("/api/invoices/50/pdf", headers=_auth_headers())
+    assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_pdf_download(client, _override_db, uploads):
+    _, cust = _setup(_override_db)
+    _invoice(_override_db, cust)
+    await client.post("/api/invoices/50/approve", headers=_auth_headers())
+    resp = await client.get("/api/invoices/50/pdf", headers=_auth_headers())
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.content.startswith(b"%PDF")
+
+
+@pytest.mark.asyncio
+async def test_send_draft(client, _override_db, outbox):
+    _, cust = _setup(_override_db)
+    _invoice(_override_db, cust)
+    resp = await client.post("/api/invoices/50/send", headers=_auth_headers())
+    assert resp.status_code == 409
+    assert outbox == []
+
+
+@pytest.mark.asyncio
+async def test_send_approved(client, _override_db, uploads, outbox):
+    _, cust = _setup(_override_db)
+    _invoice(_override_db, cust)
+    await client.post("/api/invoices/50/approve", headers=_auth_headers())
+    resp = await client.post("/api/invoices/50/send", headers=_auth_headers())
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "sent"
+    assert resp.json()["sent_at"]
+    [msg] = outbox
+    assert msg["To"] == "acme@example.com"
+    assert msg["Reply-To"] == "a@b.com"
+    [att] = list(msg.iter_attachments())
+    assert att.get_filename() == "INV-0001.pdf"
+    assert att.get_content().startswith(b"%PDF")
+
+    resp = await client.post("/api/invoices/50/send", headers=_auth_headers())
+    assert resp.status_code == 409
+    assert len(outbox) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_smtp_failure(client, _override_db, uploads, monkeypatch, caplog):
+    from app.api import invoices
+
+    def fail(msg):
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(invoices, "_smtp_send", fail)
+    _, cust = _setup(_override_db)
+    inv = _invoice(_override_db, cust)
+    await client.post("/api/invoices/50/approve", headers=_auth_headers())
+    resp = await client.post("/api/invoices/50/send", headers=_auth_headers())
+    assert resp.status_code == 502
+    assert inv.status == "approved"
+    assert inv.sent_at is None
+    assert "invoice_id=50 to=acme@example.com" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_send_customer_without_email(client, _override_db, uploads, outbox):
+    _, cust = _setup(_override_db)
+    cust.email = ""
+    _invoice(_override_db, cust)
+    await client.post("/api/invoices/50/approve", headers=_auth_headers())
+    resp = await client.post("/api/invoices/50/send", headers=_auth_headers())
+    assert resp.status_code == 422
+    assert outbox == []
