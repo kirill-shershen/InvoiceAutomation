@@ -18,6 +18,11 @@ services:
       APP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/invoiceautomation
       APP_JWT_SECRET: ${APP_JWT_SECRET:-dev-secret-change-in-production}
       APP_LLM_API_KEY: ${APP_LLM_API_KEY}
+      APP_SMTP_HOST: ${APP_SMTP_HOST:-localhost}
+      APP_SMTP_PORT: ${APP_SMTP_PORT:-587}
+      APP_SMTP_USER: ${APP_SMTP_USER:-}
+      APP_SMTP_PASSWORD: ${APP_SMTP_PASSWORD:-}
+      APP_FROM_EMAIL: ${APP_FROM_EMAIL:-noreply@example.com}
     volumes:
       - uploads:/app/uploads
     depends_on:

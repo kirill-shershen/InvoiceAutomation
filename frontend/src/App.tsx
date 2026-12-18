@@ -130,6 +130,7 @@ interface InvoiceListItem {
   total_amount: number;
   issue_date: string;
   due_date: string;
+  sent_at: string | null;
   created_at: string;
 }
 
@@ -325,6 +326,7 @@ function Home() {
   const [invCurrency, setInvCurrency] = useState("USD");
   const [invNotes, setInvNotes] = useState("");
   const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [invoiceBusy, setInvoiceBusy] = useState<number | null>(null);
 
   const headers = useCallback(
     () => ({ Authorization: `Bearer ${token}` }),
@@ -543,6 +545,33 @@ function Home() {
     }
   }
 
+  async function invoiceAction(id: number, action: "approve" | "send") {
+    setInvoiceBusy(id);
+    setError("");
+    try {
+      const res = await fetch(`/api/invoices/${id}/${action}`, { method: "POST", headers: headers() });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `${action} failed (${res.status})`);
+      }
+      loadInvoices();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : `${action} failed`);
+    } finally {
+      setInvoiceBusy(null);
+    }
+  }
+
+  async function downloadPdf(inv: InvoiceListItem) {
+    const res = await fetch(`/api/invoices/${inv.id}/pdf`, { headers: headers() });
+    if (!res.ok) { setError(`Download failed (${res.status})`); return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await res.blob());
+    a.download = `${inv.invoice_number}.pdf`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
   function onDrop(e: DragEvent) {
     e.preventDefault();
     setDragging(false);
@@ -748,6 +777,7 @@ function Home() {
                 <th style={{ textAlign: "right", borderBottom: "1px solid #ccc", padding: 8 }}>Total</th>
                 <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Issue date</th>
                 <th style={{ textAlign: "left", borderBottom: "1px solid #ccc", padding: 8 }}>Due date</th>
+                <th style={{ borderBottom: "1px solid #ccc", padding: 8 }} />
               </tr>
             </thead>
             <tbody>
@@ -766,10 +796,24 @@ function Home() {
                     }}>
                       {inv.status}
                     </span>
+                    {inv.sent_at && <span style={{ marginLeft: 8, fontSize: 13, color: "#6b7280" }}>{inv.sent_at.slice(0, 10)}</span>}
                   </td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee", textAlign: "right" }}>{Number(inv.total_amount).toFixed(2)}</td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.issue_date}</td>
                   <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>{inv.due_date}</td>
+                  <td style={{ padding: 8, borderBottom: "1px solid #eee", textAlign: "right", whiteSpace: "nowrap" }}>
+                    {inv.status === "draft" && (
+                      <button onClick={() => invoiceAction(inv.id, "approve")} disabled={invoiceBusy === inv.id}>
+                        {invoiceBusy === inv.id ? "Approving…" : "Approve"}
+                      </button>
+                    )}
+                    {inv.status === "approved" && (
+                      <button onClick={() => invoiceAction(inv.id, "send")} disabled={invoiceBusy === inv.id} style={{ marginRight: 8 }}>
+                        {invoiceBusy === inv.id ? "Sending…" : "Send"}
+                      </button>
+                    )}
+                    {inv.status !== "draft" && <button onClick={() => downloadPdf(inv)}>Download PDF</button>}
+                  </td>
                 </tr>
               ))}
             </tbody>

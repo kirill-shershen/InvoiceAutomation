@@ -1,6 +1,12 @@
+import asyncio
+import logging
+import smtplib
 from datetime import date, datetime
+from email.message import EmailMessage
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -8,10 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.auth import get_current_contractor
+from app.config import settings
 from app.database import get_db
+from app.invoice_pdf import render_invoice_pdf
 from app.models import Contractor, Customer, Invoice, InvoiceStatus, LineItem, Template
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
+log = logging.getLogger(__name__)
 
 
 class LineItemIn(BaseModel):
@@ -67,6 +76,7 @@ class InvoiceOut(BaseModel):
     notes: str | None
     total_amount: float
     line_items: list[LineItemOut]
+    sent_at: datetime | None
     created_at: datetime
 
 
@@ -78,6 +88,7 @@ class InvoiceListOut(BaseModel):
     total_amount: float
     issue_date: date
     due_date: date
+    sent_at: datetime | None
     created_at: datetime
 
 
@@ -98,14 +109,16 @@ def _build_line_items(items_in: list[LineItemIn], invoice_id: int = 0) -> tuple[
 
 
 async def _get_owned_invoice(
-    invoice_id: int, contractor: Contractor, db: AsyncSession
+    invoice_id: int, contractor: Contractor, db: AsyncSession, lock: bool = False
 ) -> Invoice:
-    invoice = await db.scalar(
+    stmt = (
         select(Invoice)
-        .options(selectinload(Invoice.line_items), selectinload(Invoice.customer))
+        .options(selectinload(Invoice.line_items), selectinload(Invoice.customer),
+                 selectinload(Invoice.template))
         .where(Invoice.id == invoice_id, Invoice.contractor_id == contractor.id)
         .execution_options(populate_existing=True)
     )
+    invoice = await db.scalar(stmt.with_for_update(of=Invoice) if lock else stmt)
     if not invoice:
         raise HTTPException(404, "Invoice not found")
     return invoice
@@ -155,6 +168,7 @@ def _invoice_out(inv: Invoice) -> InvoiceOut:
             )
             for li in inv.line_items
         ],
+        sent_at=inv.sent_at,
         created_at=inv.created_at,
     )
 
@@ -225,6 +239,7 @@ async def list_invoices(
             total_amount=float(inv.total_amount),
             issue_date=inv.issue_date,
             due_date=inv.due_date,
+            sent_at=inv.sent_at,
             created_at=inv.created_at,
         )
         for inv in result.scalars()
@@ -277,3 +292,84 @@ async def update_invoice(
     await db.commit()
     invoice = await _get_owned_invoice(invoice_id, contractor, db)
     return _invoice_out(invoice)
+
+
+@router.post("/{invoice_id}/approve", response_model=InvoiceOut)
+async def approve_invoice(
+    invoice_id: int,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    invoice = await _get_owned_invoice(invoice_id, contractor, db, lock=True)
+    if invoice.status != InvoiceStatus.DRAFT:
+        raise HTTPException(409, "Only draft invoices can be approved")
+
+    path = Path(settings.upload_dir) / "invoices" / f"{invoice.id}.pdf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(render_invoice_pdf(invoice))
+    invoice.pdf_path = str(path)
+    invoice.status = InvoiceStatus.APPROVED.value
+    await db.commit()
+    return _invoice_out(await _get_owned_invoice(invoice_id, contractor, db))
+
+
+@router.get("/{invoice_id}/pdf")
+async def get_invoice_pdf(
+    invoice_id: int,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    invoice = await _get_owned_invoice(invoice_id, contractor, db)
+    if invoice.status == InvoiceStatus.DRAFT or not invoice.pdf_path:
+        raise HTTPException(409, "Invoice is not approved")
+    return FileResponse(invoice.pdf_path, media_type="application/pdf",
+                        filename=f"{invoice.invoice_number}.pdf")
+
+
+def _smtp_send(msg: EmailMessage) -> None:
+    # ponytail: STARTTLS or plain only; add smtplib.SMTP_SSL if a provider needs port 465
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=30) as smtp:
+        if settings.smtp_user:
+            smtp.starttls()
+            smtp.login(settings.smtp_user, settings.smtp_password)
+        smtp.send_message(msg)
+
+
+@router.post("/{invoice_id}/send", response_model=InvoiceOut)
+async def send_invoice(
+    invoice_id: int,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    # Row lock held through the SMTP call, so a second request waits and then sees Sent.
+    invoice = await _get_owned_invoice(invoice_id, contractor, db, lock=True)
+    if invoice.status != InvoiceStatus.APPROVED:
+        raise HTTPException(409, "Only approved invoices can be sent")
+    customer = invoice.customer
+    if not customer.email:
+        raise HTTPException(422, "Customer has no email address")
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Invoice {invoice.invoice_number} from {contractor.name}"
+    msg["From"] = settings.from_email
+    msg["To"] = customer.email
+    msg["Reply-To"] = contractor.email
+    msg.set_content(
+        f"Hello {customer.name},\n\n"
+        f"Please find attached invoice {invoice.invoice_number} for "
+        f"{float(invoice.total_amount):,.2f} {invoice.currency}, due {invoice.due_date}.\n\n"
+        f"{contractor.name}\n"
+    )
+    msg.add_attachment(Path(invoice.pdf_path).read_bytes(), maintype="application",
+                       subtype="pdf", filename=f"{invoice.invoice_number}.pdf")
+    try:
+        await asyncio.to_thread(_smtp_send, msg)
+    except OSError as e:  # smtplib.SMTPException is an OSError
+        log.exception("Email delivery failed: invoice_id=%s to=%s smtp=%s:%s",
+                      invoice.id, customer.email, settings.smtp_host, settings.smtp_port)
+        raise HTTPException(502, f"Email delivery failed: {e}")
+
+    invoice.status = InvoiceStatus.SENT.value
+    invoice.sent_at = datetime.utcnow()
+    await db.commit()
+    return _invoice_out(await _get_owned_invoice(invoice_id, contractor, db))
