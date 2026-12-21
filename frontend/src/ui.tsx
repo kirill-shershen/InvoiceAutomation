@@ -25,11 +25,24 @@ export interface InvoiceListItem {
   created_at: string;
 }
 export interface LineItem { description: string; quantity: number; unit_price: number; line_total?: number }
+export const WIRE_FIELDS = [
+  ["beneficiary_name", "Beneficiary name"],
+  ["beneficiary_address", "Beneficiary address"],
+  ["bank_name", "Bank name"],
+  ["bank_address", "Bank address"],
+  ["account_number", "Account number / IBAN"],
+  ["swift_bic", "SWIFT/BIC"],
+  ["routing_number", "Routing number (ABA)"],
+  ["payment_reference", "Payment reference"],
+] as const;
+export type WireKey = (typeof WIRE_FIELDS)[number][0];
+export type WireDetails = Partial<Record<WireKey, string | null>>;
 export interface Invoice extends InvoiceListItem {
   customer_id: number;
   billing_period_start: string | null;
   currency: string;
   notes: string | null;
+  wire_details: WireDetails | null;
   line_items: LineItem[];
 }
 export interface Customer { id: number; name: string; email: string; address: string | null }

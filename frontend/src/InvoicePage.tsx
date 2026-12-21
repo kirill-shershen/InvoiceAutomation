@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useAuth } from "./auth";
 import {
   Alert, Badge, ICON, PageHead, Spinner, errText, fmtDate, lineTotal, money, period,
-  useApi, useDownloadPdf, useToast, type Customer, type Invoice,
+  useApi, useDownloadPdf, useToast, WIRE_FIELDS, type Customer, type Invoice,
 } from "./ui";
 
 export function InvoicePage() {
@@ -18,8 +18,10 @@ export function InvoicePage() {
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [error, setError] = useState("");
   const [sendError, setSendError] = useState("");
-  const [busy, setBusy] = useState<"" | "approve" | "send">("");
+  const [busy, setBusy] = useState<"" | "approve" | "send" | "delete">("");
+  const [deleteError, setDeleteError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
+  const delDialog = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
     let live = true;
@@ -74,6 +76,18 @@ export function InvoicePage() {
     setBusy("");
   }
 
+  async function remove() {
+    setBusy("delete");
+    try {
+      await api(`/api/invoices/${inv!.id}`, { method: "DELETE" });
+      toast(`${inv!.invoice_number} deleted`);
+      navigate("/invoices", { replace: true });
+    } catch (e) {
+      setDeleteError(errText(e));
+      setBusy("");
+    }
+  }
+
   async function repeat(months: number) {
     try {
       await api("/api/recurring-schedules", { method: "POST", json: { invoice_id: inv!.id, interval_months: months } });
@@ -87,6 +101,11 @@ export function InvoicePage() {
       {ICON.down} Download PDF
     </button>
   );
+  const wire = WIRE_FIELDS.filter(([k]) => inv.wire_details?.[k]);
+  const editDelete = <>
+    <Link className="btn" to={`/invoices/${inv.id}/edit`}>Edit</Link>
+    <button className="btn ghost danger-text" onClick={() => { setDeleteError(""); delDialog.current?.showModal(); }}>Delete</button>
+  </>;
   const canRepeat = !inv.recurring_schedule_id && inv.template_id && inv.billing_period_end;
   const history = [
     { label: "Draft created", when: fmtDate(inv.created_at), done: true },
@@ -131,6 +150,12 @@ export function InvoicePage() {
             <div><span>Subtotal</span><span>{money(total, inv.currency)}</span></div>
             <div className="grand"><span>Total due</span><span>{money(total, inv.currency)}</span></div>
           </div>
+          {wire.length > 0 && (
+            <section className="wire-block" aria-labelledby="wire-k">
+              <div className="k" id="wire-k">Wire details</div>
+              <dl className="wire">{wire.map(([k, label]) => <Fragment key={k}><dt>{label}</dt><dd>{inv.wire_details![k]}</dd></Fragment>)}</dl>
+            </section>
+          )}
           {inv.notes && <div className="notes">{inv.notes}</div>}
         </article>
 
@@ -141,12 +166,16 @@ export function InvoicePage() {
               <button className="btn primary" onClick={approve} disabled={!!busy}>
                 {busy === "approve" ? <><Spinner /> Approving…</> : <>{ICON.check} Approve</>}
               </button>
-              <Link className="btn" to={`/invoices/${inv.id}/edit`}>Edit</Link>
+              {editDelete}
             </> : inv.status === "approved" ? <>
               <button className="btn primary" onClick={() => dialog.current?.showModal()}>{ICON.send} Send invoice</button>
               {email && <div className="hint center">To {email}</div>}
               {pdf}
-            </> : pdf}
+              {editDelete}
+            </> : <>
+              {pdf}
+              <div className="hint center">Sent invoices can't be edited or deleted.</div>
+            </>}
           </div>
           {canRepeat ? <>
             <div className="side-title">Repeat</div>
@@ -171,6 +200,21 @@ export function InvoicePage() {
           </ol>
         </aside>
       </div>
+
+      <dialog ref={delDialog} className="dialog" aria-labelledby="del-t" onCancel={(e) => busy === "delete" && e.preventDefault()}>
+        <header><h2 id="del-t">Delete {inv.invoice_number}?</h2></header>
+        <div className="content">
+          The invoice{inv.status === "approved" ? " and its PDF are" : " is"} removed for good. You can't undo this.
+          {inv.recurring_schedule_id ? " Its recurring schedule keeps running and won't make this billing period again." : ""}
+          {deleteError && <Alert kind="danger" title={deleteError} />}
+        </div>
+        <footer>
+          <button className="btn ghost" onClick={() => delDialog.current?.close()} disabled={busy === "delete"} autoFocus>Cancel</button>
+          <button className="btn danger" onClick={remove} disabled={busy === "delete"}>
+            {busy === "delete" ? <><Spinner /> Deleting…</> : "Delete invoice"}
+          </button>
+        </footer>
+      </dialog>
 
       {/* Native modal: focus trap and Escape (cancel) come from the browser. */}
       <dialog ref={dialog} className="dialog" aria-labelledby="dlg-t" onCancel={(e) => busy && e.preventDefault()}>

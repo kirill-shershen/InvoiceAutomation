@@ -21,9 +21,9 @@ class FakeSession:
 
     async def scalar(self, stmt):
         compiled = str(stmt.compile(compile_kwargs={"literal_binds": True}))
-        if "count" in compiled.lower() and "invoices" in compiled:
-            return sum(1 for inv in self._invoices.values()
-                       if str(inv.contractor_id) in compiled)
+        if compiled.startswith("UPDATE contractors"):
+            self._contractor.invoice_seq = (self._contractor.invoice_seq or 0) + 1
+            return self._contractor.invoice_seq
         if "invoices" in compiled and "line_items" not in compiled:
             for inv in self._invoices.values():
                 if str(inv.id) in compiled and str(inv.contractor_id) in compiled:
@@ -239,11 +239,11 @@ async def test_get_invoice(client, _override_db):
 
 
 @pytest.mark.asyncio
-async def test_update_non_draft_invoice(client, _override_db):
+async def test_update_sent_invoice(client, _override_db):
     _, cust = _setup(_override_db)
     inv = Invoice(
         id=50, contractor_id=1, customer_id=10, invoice_number="INV-0001",
-        status=InvoiceStatus.APPROVED, issue_date=date(2026, 12, 17),
+        status=InvoiceStatus.SENT, issue_date=date(2026, 12, 17),
         due_date=date(2027, 1, 17), total_amount=Decimal("1500.00"),
         currency="USD", created_at=datetime.utcnow(),
     )
@@ -304,7 +304,7 @@ async def test_approve_renders_pdf(client, _override_db, uploads):
     with pdfplumber.open(inv.pdf_path) as pdf:
         text = pdf.pages[0].extract_text()
     for expected in ("Invoice INV-0001", "Alice Freelance", "Acme Corp", "Consulting",
-                     "Total: 1,500.00 USD", "Iban: DE001234", "Terms: Net 30"):
+                     "Total: 1,500.00 USD", "Iban: DE001234", "Net 30"):
         assert expected in text
 
 

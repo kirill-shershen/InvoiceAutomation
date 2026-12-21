@@ -29,6 +29,7 @@ class Contractor(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True)
     name: Mapped[str] = mapped_column(String(255))
     password_hash: Mapped[str] = mapped_column(String(255))
+    invoice_seq: Mapped[int] = mapped_column(default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
 
     customers: Mapped[list["Customer"]] = relationship(back_populates="contractor")
@@ -115,6 +116,7 @@ class Invoice(Base):
     due_date: Mapped[date] = mapped_column()
     currency: Mapped[str] = mapped_column(String(3), default="USD")
     notes: Mapped[str | None] = mapped_column(Text)
+    wire_details: Mapped[dict | None] = mapped_column(JSONB)
     total_amount: Mapped[float] = mapped_column(Numeric(12, 2), default=0)
     pdf_path: Mapped[str | None] = mapped_column(String(500))
     sent_at: Mapped[datetime | None] = mapped_column()

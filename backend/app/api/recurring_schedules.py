@@ -126,8 +126,9 @@ async def update_schedule(
     return _out(await _get_owned_schedule(schedule_id, contractor, db))
 
 
-async def _generate_one(db: AsyncSession, schedule: RecurringSchedule) -> Invoice:
-    """Copy the schedule's latest Invoice into a Draft for the next Billing Period."""
+async def _generate_one(db: AsyncSession, schedule: RecurringSchedule) -> Invoice | None:
+    """Copy the schedule's latest Invoice into a Draft for the next Billing Period.
+    None, and the schedule paused, when the Contractor deleted every Invoice it had."""
     prev = await db.scalar(
         select(Invoice)
         .options(selectinload(Invoice.line_items))
@@ -135,7 +136,14 @@ async def _generate_one(db: AsyncSession, schedule: RecurringSchedule) -> Invoic
         .order_by(Invoice.billing_period_start.desc())
         .limit(1)
     )
+    if prev is None:
+        schedule.is_active = False
+        log.warning("Recurring schedule paused, it has no invoices left: schedule_id=%s", schedule.id)
+        return None
     start, end = next_period(prev.billing_period_end, schedule.interval_months)
+    # A period whose Draft was generated and then deleted stays deleted: step past it.
+    while _run_at(end) < schedule.next_run_at:
+        start, end = next_period(end, schedule.interval_months)
     issue = end + timedelta(days=1)
     invoice = Invoice(
         contractor_id=prev.contractor_id,
@@ -149,6 +157,8 @@ async def _generate_one(db: AsyncSession, schedule: RecurringSchedule) -> Invoic
         due_date=issue + (prev.due_date - prev.issue_date),
         currency=prev.currency,
         notes=prev.notes,
+        # The payment reference belongs to the previous Invoice, so the Draft starts without one.
+        wire_details={k: v for k, v in (prev.wire_details or {}).items() if k != "payment_reference"} or None,
         total_amount=prev.total_amount,
         line_items=[
             LineItem(description=li.description, quantity=li.quantity,
@@ -183,6 +193,8 @@ async def generate_due(sessions: async_sessionmaker, now: datetime | None = None
                 except IntegrityError:
                     await db.rollback()
                     log.exception("Recurring generation refused: schedule_id=%s", schedule_id)
+                    break
+                if invoice is None:
                     break
                 created += 1
                 log.info("Recurring draft created: schedule_id=%s invoice_id=%s period_start=%s",
