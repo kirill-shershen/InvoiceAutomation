@@ -166,154 +166,37 @@ interface LineItemDraft {
   description: string;
   quantity: string;
   unit_price: string;
+  missing?: string[];
+}
+
+interface NewCustomer {
+  name: string;
+  email: string;
+  address: string;
 }
 
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"];
+const NOT_FOUND = "Not found in the document";
+const AMBER = { border: "1px solid #f59e0b", background: "#fffbeb" };
 
-function FieldInput({
-  label,
-  value,
-  readOnly,
-  highlight,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  readOnly: boolean;
-  highlight: boolean;
-  onChange: (v: string) => void;
-}) {
-  return (
-    <div style={{ marginBottom: 8 }}>
-      <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>{label}</label>
-      <input
-        value={value}
-        readOnly={readOnly}
-        onChange={(e) => onChange(e.target.value)}
-        style={{
-          width: "100%",
-          padding: 6,
-          border: `1px solid ${highlight ? "#f59e0b" : "#ccc"}`,
-          borderRadius: 4,
-          background: highlight ? "#fffbeb" : readOnly ? "#f5f5f5" : undefined,
-          boxSizing: "border-box",
-        }}
-      />
-    </div>
-  );
+const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const today = () => new Date().toISOString().slice(0, 10);
+
+// Reads an extracted value as text; "" when missing or the wrong shape.
+function text(v: unknown): string {
+  return typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "";
+}
+function isoDate(v: unknown): string {
+  const s = text(v);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s)) ? s : "";
+}
+function num(v: unknown): string {
+  const s = text(v).replace(/,/g, "");
+  return s !== "" && Number.isFinite(Number(s)) ? String(Number(s)) : "";
 }
 
-function ExtractionForm({
-  data,
-  readOnly,
-  status,
-  saving,
-  approving,
-  onChange,
-  onSave,
-  onApprove,
-}: {
-  data: Record<string, unknown>;
-  readOnly: boolean;
-  status: string;
-  saving: boolean;
-  approving: boolean;
-  onChange: (d: Record<string, unknown>) => void;
-  onSave: () => void;
-  onApprove: () => void;
-}) {
-  const customer = (data.customer ?? {}) as Record<string, string>;
-  const sender = (data.sender ?? {}) as Record<string, string>;
-  const lineItems = (Array.isArray(data.line_items) ? data.line_items : []) as Array<Record<string, unknown>>;
-
-  function updateNested(section: string, field: string, value: string) {
-    const current = ((data[section] as Record<string, unknown>) ?? {});
-    onChange({ ...data, [section]: { ...current, [field]: value } });
-  }
-
-  function updateLineItem(index: number, field: string, value: string) {
-    const items = [...lineItems];
-    items[index] = { ...items[index], [field]: value };
-    onChange({ ...data, line_items: items });
-  }
-
-  function updateField(field: string, value: string) {
-    onChange({ ...data, [field]: value });
-  }
-
-  const isNull = (v: unknown) => v === null || v === undefined || v === "";
-
-  return (
-    <div style={{ marginTop: 24, padding: 16, border: "1px solid #ccc", borderRadius: 8 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
-        <h3 style={{ margin: 0 }}>Extracted data</h3>
-        {status === "approved" && (
-          <span style={{ background: "#dcfce7", color: "#166534", padding: "2px 10px", borderRadius: 12, fontWeight: 600, fontSize: 14 }}>
-            Approved
-          </span>
-        )}
-      </div>
-
-      <h4>Customer</h4>
-      <FieldInput label="Name" value={customer.name ?? ""} readOnly={readOnly} highlight={isNull(customer.name)} onChange={(v) => updateNested("customer", "name", v)} />
-      <FieldInput label="Email" value={customer.email ?? ""} readOnly={readOnly} highlight={isNull(customer.email)} onChange={(v) => updateNested("customer", "email", v)} />
-      <FieldInput label="Address" value={customer.address ?? ""} readOnly={readOnly} highlight={isNull(customer.address)} onChange={(v) => updateNested("customer", "address", v)} />
-
-      <h4>Sender</h4>
-      <FieldInput label="Name" value={sender.name ?? ""} readOnly={readOnly} highlight={isNull(sender.name)} onChange={(v) => updateNested("sender", "name", v)} />
-      <FieldInput label="Email" value={sender.email ?? ""} readOnly={readOnly} highlight={isNull(sender.email)} onChange={(v) => updateNested("sender", "email", v)} />
-      <FieldInput label="Address" value={sender.address ?? ""} readOnly={readOnly} highlight={isNull(sender.address)} onChange={(v) => updateNested("sender", "address", v)} />
-
-      <h4>Line items</h4>
-      <table style={{ width: "100%", borderCollapse: "collapse" }}>
-        <thead>
-          <tr>
-            <th style={{ textAlign: "left", padding: 4, borderBottom: "1px solid #ccc" }}>Description</th>
-            <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Qty</th>
-            <th style={{ textAlign: "right", padding: 4, borderBottom: "1px solid #ccc" }}>Unit price</th>
-          </tr>
-        </thead>
-        <tbody>
-          {lineItems.map((item, i) => (
-            <tr key={i}>
-              <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
-                {readOnly ? String(item.description ?? "") : (
-                  <input value={String(item.description ?? "")} onChange={(e) => updateLineItem(i, "description", e.target.value)} style={{ width: "100%" }} />
-                )}
-              </td>
-              <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>
-                {readOnly ? String(item.quantity ?? "") : (
-                  <input value={String(item.quantity ?? "")} onChange={(e) => updateLineItem(i, "quantity", e.target.value)} style={{ width: 80, textAlign: "right" }} />
-                )}
-              </td>
-              <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>
-                {readOnly ? String(item.unit_price ?? "") : (
-                  <input value={String(item.unit_price ?? "")} onChange={(e) => updateLineItem(i, "unit_price", e.target.value)} style={{ width: 100, textAlign: "right" }} />
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <div style={{ marginTop: 16 }}>
-        <FieldInput label="Payment terms" value={String(data.payment_terms ?? "")} readOnly={readOnly} highlight={isNull(data.payment_terms)} onChange={(v) => updateField("payment_terms", v)} />
-        <FieldInput label="Currency" value={String(data.currency ?? "")} readOnly={readOnly} highlight={isNull(data.currency)} onChange={(v) => updateField("currency", v)} />
-        <FieldInput label="Contract reference" value={String(data.contract_reference ?? "")} readOnly={readOnly} highlight={isNull(data.contract_reference)} onChange={(v) => updateField("contract_reference", v)} />
-      </div>
-
-      {!readOnly && (
-        <div style={{ marginTop: 16, display: "flex", gap: 12 }}>
-          <button onClick={onSave} disabled={saving}>
-            {saving ? "Saving…" : "Save edits"}
-          </button>
-          <button onClick={onApprove} disabled={approving} style={{ background: "#16a34a", color: "white", border: "none", padding: "8px 16px", borderRadius: 4, cursor: "pointer" }}>
-            {approving ? "Approving…" : "Approve"}
-          </button>
-        </div>
-      )}
-    </div>
-  );
+function NotFound({ show }: { show: boolean }) {
+  return show ? <div style={{ color: "#b45309", fontSize: 12 }}>{NOT_FOUND}</div> : null;
 }
 
 function Home() {
@@ -322,11 +205,7 @@ function Home() {
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
-  const [extracting, setExtracting] = useState<number | null>(null);
-  const [viewExtraction, setViewExtraction] = useState<ExtractionData | null>(null);
-  const [editData, setEditData] = useState<Record<string, unknown> | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [approving, setApproving] = useState(false);
+  const [reading, setReading] = useState<number | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [invoices, setInvoices] = useState<InvoiceListItem[]>([]);
@@ -338,9 +217,15 @@ function Home() {
   const [invLineItems, setInvLineItems] = useState<LineItemDraft[]>([{ description: "", quantity: "1", unit_price: "" }]);
   const [invBillingStart, setInvBillingStart] = useState("");
   const [invBillingEnd, setInvBillingEnd] = useState("");
+  const [invIssueDate, setInvIssueDate] = useState(today);
   const [invDueDate, setInvDueDate] = useState("");
   const [invCurrency, setInvCurrency] = useState("USD");
   const [invNotes, setInvNotes] = useState("");
+  // Upload mode: the form was opened from a Document and Save approves its Extraction.
+  const [invDoc, setInvDoc] = useState<Doc | null>(null);
+  const [extractError, setExtractError] = useState("");
+  const [missing, setMissing] = useState<Set<string>>(new Set());
+  const [newCustomer, setNewCustomer] = useState<NewCustomer | null>(null);
   const [creatingInvoice, setCreatingInvoice] = useState(false);
   const [editingInvoiceId, setEditingInvoiceId] = useState<number | null>(null);
   const [invoiceBusy, setInvoiceBusy] = useState<number | null>(null);
@@ -396,6 +281,8 @@ function Home() {
       const doc: Doc = await res.json();
       setDocs((prev) => [doc, ...prev]);
       if (fileRef.current) fileRef.current.value = "";
+      setUploading(false);
+      await openFromDocument(doc);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Upload failed");
     } finally {
@@ -403,101 +290,113 @@ function Home() {
     }
   }
 
-  async function extractDoc(docId: number) {
+  function setDocStatus(docId: number, status: string) {
+    setDocs((prev) => prev.map((d) => (d.id === docId ? { ...d, extraction_status: status } : d)));
+  }
+
+  // Opens the invoice form filled from a Document: reads its pending Extraction,
+  // or runs the extraction (again, when it failed).
+  async function openFromDocument(doc: Doc) {
+    resetInvoiceForm();
     setError("");
-    setExtracting(docId);
+    setInvDoc(doc);
+    setReading(doc.id);
+    const customerList = await openInvoiceForm();
     try {
-      const res = await fetch(`/api/documents/${docId}/extract`, {
-        method: "POST",
+      const pending = doc.extraction_status === "pending";
+      const res = await fetch(`/api/documents/${doc.id}/${pending ? "extraction" : "extract"}`, {
+        method: pending ? "GET" : "POST",
         headers: headers(),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Extraction failed (${res.status})`);
+        if (!pending) setDocStatus(doc.id, "failed");
+        throw new Error(typeof err.detail === "string" ? err.detail : `Extraction failed (${res.status})`);
       }
-      setDocs((prev) =>
-        prev.map((d) => (d.id === docId ? { ...d, extraction_status: "pending" } : d)),
-      );
+      const ext: ExtractionData = await res.json();
+      setDocStatus(doc.id, ext.status);
+      fillFromExtraction(ext.extracted_data ?? {}, customerList);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Extraction failed");
+      setExtractError(e instanceof Error ? e.message : "Extraction failed");
+      fillFromExtraction(null, customerList);
     } finally {
-      setExtracting(null);
+      setReading(null);
     }
   }
 
-  async function showExtraction(docId: number) {
-    if (viewExtraction?.document_id === docId) {
-      setViewExtraction(null);
-      setEditData(null);
+  // Fills every form field the extraction read; marks the ones it did not. null = extraction failed.
+  function fillFromExtraction(data: Record<string, unknown> | null, customerList: CustomerOption[]) {
+    const d = data ?? {};
+    const miss = new Set<string>();
+    const val = (key: string, v: string) => { if (!v) miss.add(key); return v; };
+
+    const cust = (d.customer && typeof d.customer === "object" ? d.customer : {}) as Record<string, unknown>;
+    const name = text(cust.name);
+    const match = name ? customerList.find((c) => sameName(c.name, name)) : undefined;
+    if (match) setInvCustomerId(String(match.id));
+    else if (name) setNewCustomer({ name, email: text(cust.email), address: text(cust.address) });
+    else miss.add("customer");
+
+    const items = (Array.isArray(d.line_items) ? d.line_items : [])
+      .filter((li): li is Record<string, unknown> => !!li && typeof li === "object")
+      .map((li) => {
+        const row = { description: text(li.description), quantity: num(li.quantity), unit_price: num(li.unit_price) };
+        return { ...row, missing: (Object.keys(row) as (keyof typeof row)[]).filter((k) => !row[k]) };
+      });
+    setInvLineItems(items.length ? items
+      : [{ description: "", quantity: "", unit_price: "", missing: ["description", "quantity", "unit_price"] }]);
+
+    setInvIssueDate(val("issue_date", isoDate(d.issue_date)));
+    setInvDueDate(val("due_date", isoDate(d.due_date)));
+    setInvBillingStart(val("billing_period_start", isoDate(d.billing_period_start)));
+    setInvBillingEnd(val("billing_period_end", isoDate(d.billing_period_end)));
+    const currency = text(d.currency).toUpperCase();
+    setInvCurrency(val("currency", /^[A-Z]{3}$/.test(currency) ? currency : ""));
+    setInvNotes(val("notes", text(d.notes)));
+    setMissing(miss);
+  }
+
+  // Wraps a field setter so typing a value clears its "Not found" mark.
+  function marked(key: string, set: (v: string) => void) {
+    return (v: string) => {
+      set(v);
+      if (v) setMissing((prev) => { const next = new Set(prev); next.delete(key); return next; });
+    };
+  }
+  const amber = (key: string) => (missing.has(key) ? AMBER : {});
+
+  async function addCustomer() {
+    if (!newCustomer) return;
+    setError("");
+    const res = await fetch("/api/customers", {
+      method: "POST",
+      headers: { ...headers(), "Content-Type": "application/json" },
+      body: JSON.stringify(newCustomer),
+    });
+    if (!res.ok && res.status !== 409) {
+      const err = await res.json().catch(() => ({}));
+      setError(typeof err.detail === "string" ? err.detail : `Add customer failed (${res.status})`);
       return;
     }
-    const res = await fetch(`/api/documents/${docId}/extraction`, {
-      headers: headers(),
-    });
-    if (res.ok) {
-      const ext: ExtractionData = await res.json();
-      setViewExtraction(ext);
-      setEditData(ext.status === "pending" ? structuredClone(ext.extracted_data) : null);
-    }
+    // 409: the Contractor already has it, so select that one.
+    const list = await openInvoiceForm();
+    const added = list.find((c) => sameName(c.name, newCustomer.name));
+    if (added) marked("customer", setInvCustomerId)(String(added.id));
+    setNewCustomer(null);
   }
 
-  async function saveExtraction() {
-    if (!viewExtraction || !editData) return;
-    setSaving(true);
-    setError("");
-    try {
-      const res = await fetch(`/api/documents/${viewExtraction.document_id}/extraction`, {
-        method: "PUT",
-        headers: { ...headers(), "Content-Type": "application/json" },
-        body: JSON.stringify({ extracted_data: editData }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Save failed (${res.status})`);
-      }
-      const updated: ExtractionData = await res.json();
-      setViewExtraction(updated);
-      setEditData(structuredClone(updated.extracted_data));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Save failed");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function approveExtraction() {
-    if (!viewExtraction) return;
-    setApproving(true);
-    setError("");
-    try {
-      const res = await fetch(`/api/documents/${viewExtraction.document_id}/extraction/approve`, {
-        method: "POST",
-        headers: headers(),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Approve failed (${res.status})`);
-      }
-      const { extraction }: { extraction: ExtractionData } = await res.json();
-      setViewExtraction(extraction);
-      setEditData(null);
-      setDocs((prev) =>
-        prev.map((d) => (d.id === extraction.document_id ? { ...d, extraction_status: "approved" } : d)),
-      );
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Approve failed");
-    } finally {
-      setApproving(false);
-    }
-  }
-
-  async function openInvoiceForm() {
+  async function openInvoiceForm(): Promise<CustomerOption[]> {
     setShowInvoiceForm(true);
     setError("");
     try {
       const res = await fetch("/api/customers", { headers: headers() });
-      if (res.ok) setCustomers(await res.json());
+      if (res.ok) {
+        const list: CustomerOption[] = await res.json();
+        setCustomers(list);
+        return list;
+      }
     } catch {}
+    return [];
   }
 
   async function loadTemplates(customerId: string) {
@@ -510,7 +409,8 @@ function Home() {
   }
 
   function onCustomerChange(customerId: string) {
-    setInvCustomerId(customerId);
+    marked("customer", setInvCustomerId)(customerId);
+    setNewCustomer(null);
     setInvTemplateId("");
     loadTemplates(customerId);
   }
@@ -548,13 +448,16 @@ function Home() {
     })));
     setInvBillingStart(inv.billing_period_start ?? "");
     setInvBillingEnd(inv.billing_period_end ?? "");
+    setInvIssueDate(inv.issue_date);
     setInvDueDate(inv.due_date);
     setInvCurrency(inv.currency);
     setInvNotes(inv.notes ?? "");
   }
 
   function updateLineItem(index: number, field: keyof LineItemDraft, value: string) {
-    setInvLineItems((prev) => prev.map((li, i) => i === index ? { ...li, [field]: value } : li));
+    setInvLineItems((prev) => prev.map((li, i) => i !== index ? li : {
+      ...li, [field]: value, missing: value ? li.missing?.filter((m) => m !== field) : li.missing,
+    }));
   }
 
   function resetInvoiceForm() {
@@ -565,15 +468,26 @@ function Home() {
     setInvLineItems([{ description: "", quantity: "1", unit_price: "" }]);
     setInvBillingStart("");
     setInvBillingEnd("");
+    setInvIssueDate(today());
     setInvDueDate("");
     setInvCurrency("USD");
     setInvNotes("");
+    setInvDoc(null);
+    setExtractError("");
+    setMissing(new Set());
+    setNewCustomer(null);
   }
 
   async function createInvoice() {
     setError("");
-    if (!invCustomerId || !invDueDate) {
-      setError("Customer and due date are required");
+    const empty = [
+      !invCustomerId && "Customer",
+      !invIssueDate && "Issue date",
+      !invDueDate && "Due date",
+      !invLineItems.some((li) => li.description.trim()) && "a line item with a description",
+    ].filter(Boolean);
+    if (empty.length) {
+      setError(`Fill in: ${empty.join(", ")}`);
       return;
     }
     setCreatingInvoice(true);
@@ -584,6 +498,7 @@ function Home() {
         body: JSON.stringify({
           customer_id: Number(invCustomerId),
           template_id: invTemplateId ? Number(invTemplateId) : null,
+          ...(invDoc ? { document_id: invDoc.id } : {}),
           line_items: invLineItems.filter((li) => li.description).map((li) => ({
             description: li.description,
             quantity: Number(li.quantity) || 1,
@@ -591,16 +506,17 @@ function Home() {
           })),
           billing_period_start: invBillingStart || null,
           billing_period_end: invBillingEnd || null,
-          ...(editingInvoiceId ? {} : { issue_date: new Date().toISOString().slice(0, 10) }),
+          issue_date: invIssueDate,
           due_date: invDueDate,
-          currency: invCurrency,
+          currency: invCurrency || undefined,
           notes: invNotes || null,
         }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Save failed (${res.status})`);
+        throw new Error(typeof err.detail === "string" ? err.detail : `Save failed (${res.status})`);
       }
+      if (invDoc) setDocStatus(invDoc.id, "approved");
       resetInvoiceForm();
       loadInvoices();
     } catch (e) {
@@ -694,7 +610,7 @@ function Home() {
           onChange={onFileChange}
         />
         {uploading && <p>Uploading…</p>}
-        {error && <p style={{ color: "red" }}>{error}</p>}
+        {error && !showInvoiceForm && <p style={{ color: "red" }}>{error}</p>}
       </div>
 
       {docs.length > 0 && (
@@ -716,40 +632,23 @@ function Home() {
                   {new Date(d.uploaded_at).toLocaleString()}
                 </td>
                 <td style={{ padding: 8, borderBottom: "1px solid #eee" }}>
-                  {extracting === d.id ? (
-                    <span>Extracting…</span>
-                  ) : d.extraction_status === "pending" || d.extraction_status === "approved" ? (
-                    <>
-                      {d.extraction_status === "approved" && (
-                        <span style={{ color: "green", marginRight: 8, fontWeight: "bold" }}>Approved</span>
-                      )}
-                      <button onClick={() => showExtraction(d.id)}>
-                        {viewExtraction?.document_id === d.id ? "Hide" : "View"} extraction
-                      </button>
-                    </>
+                  {reading === d.id ? (
+                    <span>Reading…</span>
+                  ) : d.extraction_status === "approved" ? (
+                    <span style={{ color: "green", fontWeight: "bold" }}>Invoice created</span>
                   ) : d.extraction_status === "failed" ? (
-                    <span style={{ color: "red" }}>Failed</span>
+                    <>
+                      <span style={{ color: "red", marginRight: 8 }}>Failed</span>
+                      <button onClick={() => openFromDocument(d)}>Retry extraction</button>
+                    </>
                   ) : (
-                    <button onClick={() => extractDoc(d.id)}>Extract</button>
+                    <button onClick={() => openFromDocument(d)}>Open invoice</button>
                   )}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-      )}
-
-      {viewExtraction?.extracted_data && (
-        <ExtractionForm
-          data={viewExtraction.status === "pending" && editData ? editData : viewExtraction.extracted_data}
-          readOnly={viewExtraction.status !== "pending"}
-          status={viewExtraction.status}
-          saving={saving}
-          approving={approving}
-          onChange={setEditData}
-          onSave={saveExtraction}
-          onApprove={approveExtraction}
-        />
       )}
 
       <div style={{ marginTop: 32 }}>
@@ -760,23 +659,48 @@ function Home() {
 
         {showInvoiceForm && (
           <div style={{ padding: 16, border: "1px solid #ccc", borderRadius: 8, marginBottom: 24 }}>
-            <h3 style={{ marginTop: 0 }}>{editingInvoiceId ? "Edit invoice" : "Create invoice"}</h3>
+            <h3 style={{ marginTop: 0 }}>
+              {editingInvoiceId ? "Edit invoice" : invDoc ? `Invoice from ${invDoc.filename}` : "Create invoice"}
+            </h3>
+            {error && <p style={{ color: "red" }}>{error}</p>}
+            {invDoc && reading === invDoc.id ? <p>Reading {invDoc.filename}…</p> : <>
+            {extractError && (
+              <p style={{ color: "#b45309" }}>
+                {extractError}{" "}
+                <button onClick={() => openFromDocument({ ...invDoc!, extraction_status: "failed" })}>Retry extraction</button>
+              </p>
+            )}
 
             <div style={{ marginBottom: 8 }}>
               <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Customer</label>
-              <select value={invCustomerId} onChange={(e) => onCustomerChange(e.target.value)} style={{ width: "100%", padding: 6 }}>
+              <select aria-label="Customer" value={invCustomerId} onChange={(e) => onCustomerChange(e.target.value)} style={{ width: "100%", padding: 6, ...amber("customer") }}>
                 <option value="">Select customer…</option>
                 {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
+              <NotFound show={missing.has("customer")} />
             </div>
 
-            <div style={{ marginBottom: 8 }}>
+            {newCustomer && (
+              <div style={{ padding: 12, border: "1px solid #93c5fd", background: "#eff6ff", borderRadius: 6, marginBottom: 8 }}>
+                <p style={{ marginTop: 0 }}>The document bills a customer you don't have yet.</p>
+                {(["name", "email", "address"] as const).map((f) => (
+                  <label key={f} style={{ display: "block", marginBottom: 6 }}>
+                    {f[0].toUpperCase() + f.slice(1)}
+                    <input value={newCustomer[f]} onChange={(e) => setNewCustomer({ ...newCustomer, [f]: e.target.value })}
+                      style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
+                  </label>
+                ))}
+                <button onClick={addCustomer} disabled={!newCustomer.name.trim()}>Add customer</button>
+              </div>
+            )}
+
+            {!invDoc && <div style={{ marginBottom: 8 }}>
               <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Template</label>
               <select value={invTemplateId} onChange={(e) => onTemplateChange(e.target.value)} disabled={!invCustomerId} style={{ width: "100%", padding: 6 }}>
                 <option value="">No template</option>
                 {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
-            </div>
+            </div>}
 
             <h4>Line items</h4>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -793,13 +717,16 @@ function Home() {
                 {invLineItems.map((li, i) => (
                   <tr key={i}>
                     <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
-                      <input value={li.description} onChange={(e) => updateLineItem(i, "description", e.target.value)} style={{ width: "100%" }} />
+                      <input aria-label={`Description ${i + 1}`} value={li.description} onChange={(e) => updateLineItem(i, "description", e.target.value)} style={{ width: "100%", ...(li.missing?.includes("description") ? AMBER : {}) }} />
+                      <NotFound show={!!li.missing?.includes("description")} />
                     </td>
                     <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
-                      <input type="number" value={li.quantity} onChange={(e) => updateLineItem(i, "quantity", e.target.value)} style={{ width: 80, textAlign: "right" }} />
+                      <input aria-label={`Quantity ${i + 1}`} type="number" value={li.quantity} onChange={(e) => updateLineItem(i, "quantity", e.target.value)} style={{ width: 80, textAlign: "right", ...(li.missing?.includes("quantity") ? AMBER : {}) }} />
+                      <NotFound show={!!li.missing?.includes("quantity")} />
                     </td>
                     <td style={{ padding: 4, borderBottom: "1px solid #eee" }}>
-                      <input type="number" value={li.unit_price} onChange={(e) => updateLineItem(i, "unit_price", e.target.value)} style={{ width: 100, textAlign: "right" }} />
+                      <input aria-label={`Unit price ${i + 1}`} type="number" value={li.unit_price} onChange={(e) => updateLineItem(i, "unit_price", e.target.value)} style={{ width: 100, textAlign: "right", ...(li.missing?.includes("unit_price") ? AMBER : {}) }} />
+                      <NotFound show={!!li.missing?.includes("unit_price")} />
                     </td>
                     <td style={{ padding: 4, borderBottom: "1px solid #eee", textAlign: "right" }}>
                       {((Number(li.quantity) || 0) * (Number(li.unit_price) || 0)).toFixed(2)}
@@ -825,35 +752,36 @@ function Home() {
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 16 }}>
-              <div>
-                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Billing period start</label>
-                <input type="date" value={invBillingStart} onChange={(e) => setInvBillingStart(e.target.value)} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
-              </div>
-              <div>
-                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Billing period end</label>
-                <input type="date" value={invBillingEnd} onChange={(e) => setInvBillingEnd(e.target.value)} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
-              </div>
-              <div>
-                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Due date *</label>
-                <input type="date" value={invDueDate} onChange={(e) => setInvDueDate(e.target.value)} required style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
-              </div>
-              <div>
-                <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Currency</label>
-                <input value={invCurrency} onChange={(e) => setInvCurrency(e.target.value)} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
-              </div>
+              {([
+                ["issue_date", "Issue date *", "date", invIssueDate, setInvIssueDate],
+                ["due_date", "Due date *", "date", invDueDate, setInvDueDate],
+                ["billing_period_start", "Billing period start", "date", invBillingStart, setInvBillingStart],
+                ["billing_period_end", "Billing period end", "date", invBillingEnd, setInvBillingEnd],
+                ["currency", "Currency", "text", invCurrency, setInvCurrency],
+              ] as const).map(([key, label, type, value, set]) => (
+                <label key={key} style={{ display: "block", fontWeight: 500 }}>
+                  {label}
+                  <input type={type} value={value} onChange={(e) => marked(key, set)(e.target.value)}
+                    style={{ display: "block", width: "100%", padding: 6, boxSizing: "border-box", fontWeight: "normal", ...amber(key) }} />
+                  <NotFound show={missing.has(key)} />
+                </label>
+              ))}
             </div>
 
-            <div style={{ marginTop: 12 }}>
-              <label style={{ display: "block", fontWeight: 500, marginBottom: 2 }}>Notes</label>
-              <textarea value={invNotes} onChange={(e) => setInvNotes(e.target.value)} rows={3} style={{ width: "100%", padding: 6, boxSizing: "border-box" }} />
-            </div>
+            <label style={{ display: "block", fontWeight: 500, marginTop: 12 }}>
+              Notes
+              <textarea value={invNotes} onChange={(e) => marked("notes", setInvNotes)(e.target.value)} rows={3}
+                style={{ display: "block", width: "100%", padding: 6, boxSizing: "border-box", ...amber("notes") }} />
+              <NotFound show={missing.has("notes")} />
+            </label>
 
             <div style={{ marginTop: 16, display: "flex", gap: 12 }}>
               <button onClick={createInvoice} disabled={creatingInvoice} style={{ background: "#2563eb", color: "white", border: "none", padding: "8px 16px", borderRadius: 4, cursor: "pointer" }}>
-                {creatingInvoice ? "Saving…" : editingInvoiceId ? "Save invoice" : "Create invoice"}
+                {creatingInvoice ? "Saving…" : editingInvoiceId || invDoc ? "Save invoice" : "Create invoice"}
               </button>
               <button onClick={resetInvoiceForm}>Cancel</button>
             </div>
+            </>}
           </div>
         )}
 
