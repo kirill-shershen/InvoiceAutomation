@@ -149,6 +149,25 @@ async def _check_refs(
         raise HTTPException(422, "Template does not belong to the customer")
 
 
+async def _check_duplicate(db: AsyncSession, inv: Invoice) -> None:
+    """Refuse an Invoice matching another of the Contractor's on Customer, Billing Period and total."""
+    if inv.billing_period_start is None or inv.billing_period_end is None:
+        return
+    # ponytail: app-level check, two concurrent saves can both pass; add a DB constraint if that bites
+    stmt = select(Invoice.invoice_number).where(
+        Invoice.contractor_id == inv.contractor_id,
+        Invoice.customer_id == inv.customer_id,
+        Invoice.billing_period_start == inv.billing_period_start,
+        Invoice.billing_period_end == inv.billing_period_end,
+        Invoice.total_amount == inv.total_amount,
+    )
+    if inv.id is not None:
+        stmt = stmt.where(Invoice.id != inv.id)
+    dup = await db.scalar(stmt.limit(1))
+    if dup:
+        raise HTTPException(409, f"Duplicate of invoice {dup} (same customer, billing period and amount)")
+
+
 async def next_invoice_number(db: AsyncSession, contractor_id: int) -> str:
     # ponytail: sequential counter, switch to a gapless sequence if concurrency matters
     count = await db.scalar(
@@ -211,6 +230,7 @@ async def create_invoice(
         notes=body.notes,
         total_amount=total,
     )
+    await _check_duplicate(db, invoice)  # before db.add, so autoflush doesn't match it to itself
     db.add(invoice)
     try:
         await db.flush()
@@ -301,6 +321,7 @@ async def update_invoice(
             db.add(li)
         invoice.total_amount = total
 
+    await _check_duplicate(db, invoice)
     await db.commit()
     invoice = await _get_owned_invoice(invoice_id, contractor, db)
     return _invoice_out(invoice)

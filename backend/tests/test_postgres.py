@@ -355,3 +355,38 @@ async def test_unique_invoice_per_schedule_period(client, db):
     with pytest.raises(IntegrityError):
         await db.commit()
     await db.rollback()
+
+
+async def test_duplicate_customer_period_amount(client, db):
+    c, h = await _contractor(db)
+    cust = await _customer(db, c)
+    body = {**_invoice_body(cust.id),
+            "billing_period_start": "2026-11-01", "billing_period_end": "2026-11-30"}
+    first = await client.post("/api/invoices", json=body, headers=h)
+    assert first.status_code == 201
+    number = first.json()["invoice_number"]
+
+    dup = await client.post("/api/invoices", json=body, headers=h)
+    assert dup.status_code == 409
+    assert number in dup.json()["detail"]
+
+    # Different amount saves; editing it back to the first one's amount is refused.
+    other = {**body, "line_items": [{"description": "Work", "quantity": 1, "unit_price": 150}]}
+    second = await client.post("/api/invoices", json=other, headers=h)
+    assert second.status_code == 201
+    sid = second.json()["id"]
+    resp = await client.put(f"/api/invoices/{sid}", json={"line_items": body["line_items"]}, headers=h)
+    assert resp.status_code == 409
+    assert (await client.get(f"/api/invoices/{sid}", headers=h)).json()["total_amount"] == 150
+
+    # Editing a Draft without changing it does not match itself.
+    assert (await client.put(f"/api/invoices/{first.json()['id']}", json={"notes": "x"},
+                             headers=h)).status_code == 200
+    # No Billing Period: no check.
+    assert (await client.post("/api/invoices", json=_invoice_body(cust.id), headers=h)).status_code == 201
+    assert (await client.post("/api/invoices", json=_invoice_body(cust.id), headers=h)).status_code == 201
+    # Another Contractor's identical Invoice is not a duplicate.
+    c2, h2 = await _contractor(db)
+    cust2 = await _customer(db, c2)
+    assert (await client.post("/api/invoices", json={**body, "customer_id": cust2.id},
+                              headers=h2)).status_code == 201
