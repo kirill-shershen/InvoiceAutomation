@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "rea
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   Alert, ApiError, FileIcon, ICON, PageHead, Spinner, errText, fmtDate, lineTotal, money, period, today,
-  useApi, useToast, type Customer, type Doc, type Invoice, type Template,
+  useApi, useToast, WIRE_FIELDS, type Customer, type Doc, type Invoice, type InvoiceListItem, type Template,
+  type WireDetails, type WireKey,
 } from "./ui";
 
 // ---------- Upload ----------
@@ -77,18 +78,46 @@ export function Upload() {
 interface Line { description: string; quantity: string; unit_price: string; missing?: string[] }
 interface Form {
   customer_id: string; template_id: string; lines: Line[]; issue_date: string; due_date: string;
-  ps: string; pe: string; currency: string; notes: string;
+  ps: string; pe: string; currency: string; notes: string; wire: Wire;
 }
+type Wire = Record<WireKey, string>;
 interface NewCustomer { name: string; email: string; address: string }
 type Mode = "new" | "edit" | "upload";
 
 const CURRENCIES = ["USD", "EUR", "GBP", "SEK"];
 const NOT_FOUND = "Not found in the document";
 const blankLine = (): Line => ({ description: "", quantity: "1", unit_price: "" });
+const wireFrom = (w?: WireDetails | null): Wire =>
+  Object.fromEntries(WIRE_FIELDS.map(([k]) => [k, w?.[k] ?? ""])) as Wire;
+const hasWire = (w: Wire) => Object.values(w).some((v) => v.trim());
 const blankForm = (): Form => ({
   customer_id: "", template_id: "", lines: [blankLine()], issue_date: today(), due_date: "",
-  ps: "", pe: "", currency: "USD", notes: "",
+  ps: "", pe: "", currency: "USD", notes: "", wire: wireFrom(),
 });
+
+// Extracted bank details come as an object with free-form keys, or as "IBAN: …, SWIFT: …" text.
+// Each key goes to the first wire field whose pattern it matches; order matters.
+const BANK_KEYS: [RegExp, WireKey][] = [
+  [/(benef|holder|payee).*addr/, "beneficiary_address"], [/benef|holder|payee/, "beneficiary_name"],
+  [/swift|bic/, "swift_bic"], [/routing|aba/, "routing_number"], [/iban|account/, "account_number"],
+  [/bank.*addr|branch/, "bank_address"], [/bank/, "bank_name"], [/ref/, "payment_reference"],
+];
+function wireFromBank(bank: unknown, sender?: unknown): Wire {
+  const w = wireFrom();
+  const pairs: [string, unknown][] = typeof bank === "string"
+    ? bank.split(/[\n;]|,(?=[\w ()/-]+:)/).map((p) => p.split(/:(.*)/s)).filter((p) => p.length > 1).map(([k, v]) => [k, v])
+    : bank && typeof bank === "object" ? Object.entries(bank) : [];
+  for (const [k, v] of pairs) {
+    const key = BANK_KEYS.find(([re]) => re.test(k.toLowerCase().trim()))?.[1];
+    if (key && !w[key]) w[key] = text(v);
+  }
+  if (!hasWire(w)) return w;
+  // The sender is the one being paid, so it is the beneficiary unless the bank details name one.
+  const s = (sender && typeof sender === "object" ? sender : {}) as Record<string, unknown>;
+  w.beneficiary_name ||= text(s.name);
+  w.beneficiary_address ||= text(s.address);
+  return w;
+}
 const LABEL: Record<string, string> = {
   customer: "Customer", issue_date: "Issue date", due_date: "Due date", billing_period_start: "Billing period start",
   billing_period_end: "Billing period end", currency: "Currency", notes: "Notes", lines: "Line items",
@@ -137,6 +166,8 @@ function EditorPage() {
   const [reading, setReading] = useState(mode === "upload");
   const [loading, setLoading] = useState(mode === "edit");
   const [number, setNumber] = useState("");
+  const [status, setStatus] = useState("");
+  const lastWire = useRef<Wire>(wireFrom());
   const [saving, setSaving] = useState(false);
   const started = useRef(false);
 
@@ -167,6 +198,8 @@ function EditorPage() {
         return { ...row, missing: (Object.keys(row) as (keyof typeof row)[]).filter((k) => !row[k]) };
       });
     const currency = text(d.currency).toUpperCase();
+    const sender = d.sender && typeof d.sender === "object" ? d.sender as Record<string, unknown> : {};
+    const wire = wireFromBank(sender.bank_details ?? d.bank_details, sender);
     setF({
       customer_id: match ? String(match.id) : "",
       template_id: "",
@@ -177,6 +210,7 @@ function EditorPage() {
       pe: val("billing_period_end", isoDate(d.billing_period_end)),
       currency: val("currency", /^[A-Z]{3}$/.test(currency) ? currency : ""),
       notes: val("notes", text(d.notes)),
+      wire: hasWire(wire) ? wire : lastWire.current,
     });
     setMissing(miss);
   }
@@ -206,15 +240,23 @@ function EditorPage() {
     started.current = true;
     (async () => {
       const list = await loadCustomers();
+      // New invoices start with the wire details of the Contractor's most recent invoice.
+      if (mode !== "edit") {
+        const newest = (await api<InvoiceListItem[]>("/api/invoices").catch(() => []))[0];
+        // The payment reference belongs to that one invoice, so it is not carried over.
+        if (newest) lastWire.current = { ...wireFrom((await api<Invoice>(`/api/invoices/${newest.id}`).catch(() => null))?.wire_details), payment_reference: "" };
+        if (mode === "new") setF((p) => ({ ...p, wire: lastWire.current }));
+      }
       if (mode === "edit") {
         try {
           const inv = await api<Invoice>(`/api/invoices/${id}`);
           setNumber(inv.invoice_number);
+          setStatus(inv.status);
           setF({
             customer_id: String(inv.customer_id), template_id: inv.template_id ? String(inv.template_id) : "",
             lines: inv.line_items.map((li) => ({ description: li.description, quantity: String(li.quantity), unit_price: String(li.unit_price) })),
             issue_date: inv.issue_date, due_date: inv.due_date, ps: inv.billing_period_start ?? "", pe: inv.billing_period_end ?? "",
-            currency: inv.currency, notes: inv.notes ?? "",
+            currency: inv.currency, notes: inv.notes ?? "", wire: wireFrom(inv.wire_details),
           });
           await loadTemplates(String(inv.customer_id));
         } catch (e) { setSaveError({ message: errText(e) }); }
@@ -250,11 +292,15 @@ function EditorPage() {
   }
   function onTemplate(v: string) {
     const t = templates.find((x) => String(x.id) === v);
+    const sf = t?.static_fields ?? {};
+    const sender = sf.sender && typeof sf.sender === "object" ? sf.sender as Record<string, unknown> : {};
+    const wire = wireFromBank(sender.bank_details ?? sf.bank_details, sender);
     setF((p) => ({
       ...p, template_id: v,
       ...(t?.static_fields.line_items?.length ? { lines: t.static_fields.line_items.map((li) => ({
         description: li.description, quantity: String(li.quantity), unit_price: String(li.unit_price) })) } : {}),
       ...(t?.static_fields.currency ? { currency: t.static_fields.currency } : {}),
+      ...(hasWire(wire) ? { wire } : {}),
     }));
     if (t) toast(`Filled from “${t.name}”`);
   }
@@ -306,10 +352,12 @@ function EditorPage() {
           due_date: f.due_date,
           currency: f.currency || undefined,
           notes: f.notes || null,
+          wire_details: hasWire(f.wire) ? f.wire : null,
         },
       });
       toast(mode === "upload" ? `${inv.invoice_number} saved and approved. Its PDF is ready.`
-        : mode === "edit" ? `${inv.invoice_number} saved` : `${inv.invoice_number} saved as a draft`);
+        : mode === "edit" ? `${inv.invoice_number} saved${inv.status === "approved" ? ". Its PDF is updated." : ""}`
+        : `${inv.invoice_number} saved as a draft`);
       navigate(`/invoices/${inv.id}`);
     } catch (err) {
       const dupNumber = err instanceof ApiError && err.status === 409 ? /INV-\d+/.exec(err.message)?.[0] : undefined;
@@ -472,10 +520,25 @@ function EditorPage() {
             </div>
           </section>
 
+          <section className="section" aria-labelledby="h-wire">
+            <h2 id="h-wire">Wire details</h2>
+            <p className="hint">Printed on the invoice so the customer can pay by bank transfer. Leave blank to leave it off.</p>
+            <div className="grid2">
+              {WIRE_FIELDS.map(([k, label]) => (
+                <div key={k} className={`field ${k.endsWith("address") ? "full" : ""}`}>
+                  <label htmlFor={`wire-${k}`}>{label}</label>
+                  <input className="input" id={`wire-${k}`} value={f.wire[k]} autoComplete="off"
+                    maxLength={k === "swift_bic" ? 11 : k === "routing_number" ? 9 : k === "account_number" ? 64 : k.endsWith("address") ? 500 : 255}
+                    onChange={(e) => setF((p) => ({ ...p, wire: { ...p.wire, [k]: e.target.value } }))} />
+                </div>
+              ))}
+            </div>
+          </section>
+
           <section className="section" aria-labelledby="h-notes">
             <h2 id="h-notes">Notes</h2>
             {field("notes", "Shown at the bottom of the invoice", (
-              <textarea {...inputProps("notes")} rows={3} value={f.notes} placeholder="Payment terms, bank details or a thank-you"
+              <textarea {...inputProps("notes")} rows={3} value={f.notes} placeholder="Payment terms or a thank-you"
                 onChange={(e) => set("notes", "notes")(e.target.value)} />
             ))}
           </section>
@@ -503,6 +566,7 @@ function EditorPage() {
             </button>
             <button className="btn ghost" onClick={() => navigate(mode === "edit" ? `/invoices/${id}` : "/invoices")}>Cancel</button>
             <div className="hint center">{mode === "upload" ? "Saving approves the invoice and makes its PDF. Nothing is emailed yet."
+              : status === "approved" ? "Saving updates the PDF. The invoice stays approved and nothing is emailed."
               : "Drafts are not sent. You approve and send from the invoice page."}</div>
           </div>
         </aside>

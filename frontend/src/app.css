@@ -46,6 +46,7 @@ main:focus, main:focus-visible { outline: none; box-shadow: none; }
 .btn.ghost { border-color: transparent; background: none; box-shadow: none; color: var(--text-2); }
 .btn.ghost:hover { background: var(--surface-2); }
 .btn.danger-text { color: var(--danger-fg); }
+.btn.danger { background: var(--danger-fg); border-color: var(--danger-fg); color: #fff; }
 .btn.sm { height: 30px; padding: 0 10px; font-size: 13px; }
 .btn[disabled] { opacity: .55; cursor: not-allowed; }
 .btn .spin { width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
@@ -183,13 +184,17 @@ textarea.input { height: auto; padding: 8px 10px; resize: vertical; }
 .paper .meta dt { color: var(--text-3); }
 .paper .meta dd { margin: 0; font-variant-numeric: tabular-nums; }
 .parties { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-bottom: 28px; font-size: 13px; }
-.parties .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-3); margin-bottom: 4px; }
+.parties .k, .wire-block .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-3); margin-bottom: 4px; }
 .paper table th { background: none; padding-left: 0; }
 .paper table td { padding-left: 0; }
 .paper .totals { margin-left: auto; width: 260px; margin-top: 16px; display: grid; gap: 6px; font-variant-numeric: tabular-nums; }
 .paper .totals div { display: flex; justify-content: space-between; }
 .paper .totals .grand { border-top: 2px solid var(--text); padding-top: 8px; font-weight: 700; font-size: 16px; }
 .paper .notes { margin-top: 28px; font-size: 13px; color: var(--text-2); }
+.paper .wire-block { margin-top: 24px; }
+.paper .wire { font-size: 13px; display: grid; grid-template-columns: auto 1fr; gap: 2px 16px; }
+.paper .wire dt { color: var(--text-3); }
+.paper .wire dd { margin: 0; overflow-wrap: anywhere; }
 
 .timeline { list-style: none; margin: 0; padding: 18px 20px; display: grid; gap: 14px; }
 .timeline li { display: grid; grid-template-columns: 20px 1fr; gap: 10px; font-size: 13px; }

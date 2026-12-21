@@ -104,7 +104,7 @@ async def _draft(client, headers, customer_id):
 
 
 async def test_migration_static_fields_default(db):
-    assert (await db.scalar(text("SELECT version_num FROM alembic_version"))) == "0008"
+    assert (await db.scalar(text("SELECT version_num FROM alembic_version"))) == "0009"
     default = await db.scalar(text(
         "SELECT column_default FROM information_schema.columns "
         "WHERE table_name = 'templates' AND column_name = 'static_fields'"
@@ -502,3 +502,168 @@ async def test_add_customer(client, db):
     # Another Contractor may have the same name.
     _, hb = await _contractor(db)
     assert (await client.post("/api/customers", json={"name": "Acme Ltd"}, headers=hb)).status_code == 201
+
+
+# ---------- CR-17: edit Approved invoices, delete invoices, wire details ----------
+
+WIRE = {"beneficiary_name": "Alice Freelance", "beneficiary_address": "1 Main St, Berlin",
+        "bank_name": "Deutsche Bank", "bank_address": "Taunusanlage 12, Frankfurt",
+        "account_number": "DE89370400440532013000", "swift_bic": "DEUTDEFF",
+        "routing_number": "021000021", "payment_reference": "INV-0001"}
+
+
+def _pdf_text(path):
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        return "\n".join(p.extract_text() for p in pdf.pages)
+
+
+@pytest.fixture
+def uploads(tmp_path, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    return tmp_path
+
+
+async def test_wire_details_round_trip(client, db):
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    resp = await client.post("/api/invoices", json={**_invoice_body(c.id), "wire_details": WIRE}, headers=ha)
+    assert resp.status_code == 201 and resp.json()["wire_details"] == WIRE
+    inv_id = resp.json()["id"]
+
+    # Blank fields are dropped; all blank stores null.
+    resp = await client.put(f"/api/invoices/{inv_id}", json={"wire_details": {"bank_name": " ", "swift_bic": "DEUTDEFF"}},
+                            headers=ha)
+    assert {k: v for k, v in resp.json()["wire_details"].items() if v} == {"swift_bic": "DEUTDEFF"}
+    row = await db.scalar(select(Invoice).where(Invoice.id == inv_id).execution_options(populate_existing=True))
+    assert row.wire_details == {"swift_bic": "DEUTDEFF"}
+    resp = await client.put(f"/api/invoices/{inv_id}", json={"wire_details": {"bank_name": ""}}, headers=ha)
+    assert resp.json()["wire_details"] is None
+
+    resp = await client.put(f"/api/invoices/{inv_id}", json={"wire_details": {"swift_bic": "TOO-LONG-SWIFT"}}, headers=ha)
+    assert resp.status_code == 422
+
+
+async def test_update_clears_optional_fields(client, db):
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    body = {**_invoice_body(c.id), "notes": "Thanks", "billing_period_start": "2026-11-01",
+            "billing_period_end": "2026-11-30", "wire_details": WIRE}
+    inv_id = (await client.post("/api/invoices", json=body, headers=ha)).json()["id"]
+    resp = await client.put(f"/api/invoices/{inv_id}", headers=ha, json={
+        "notes": None, "billing_period_start": None, "billing_period_end": None, "wire_details": None})
+    out = resp.json()
+    assert (out["notes"], out["billing_period_start"], out["billing_period_end"], out["wire_details"]) == (
+        None, None, None, None)
+    # Fields left out of the body stay as they were.
+    assert out["issue_date"] == "2026-12-01" and out["line_items"][0]["description"] == "Work"
+
+
+async def test_edit_approved_rerenders_pdf(client, db, uploads):
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    inv_id = await _draft(client, ha, c.id)
+    assert (await client.post(f"/api/invoices/{inv_id}/approve", headers=ha)).status_code == 200
+
+    resp = await client.put(f"/api/invoices/{inv_id}", headers=ha, json={
+        "wire_details": WIRE, "notes": "Edited after approval",
+        "line_items": [{"description": "Design", "quantity": 3, "unit_price": 200}]})
+    assert resp.status_code == 200
+    out = resp.json()
+    assert out["status"] == "approved" and out["total_amount"] == 600
+    text_ = _pdf_text(uploads / "invoices" / f"{inv_id}.pdf")
+    for expected in ("Design", "Total: 600.00 USD", "Edited after approval", "Wire details",
+                     "Beneficiary: Alice Freelance", "SWIFT/BIC: DEUTDEFF", "Routing (ABA): 021000021",
+                     "Account / IBAN: DE89370400440532013000", "Reference: INV-0001"):
+        assert expected in text_
+
+
+async def test_sent_invoice_cannot_be_edited_or_deleted(client, db, uploads, monkeypatch):
+    from app.api import invoices
+    monkeypatch.setattr(invoices, "_smtp_send", lambda msg: None)
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    inv_id = await _draft(client, ha, c.id)
+    await client.post(f"/api/invoices/{inv_id}/approve", headers=ha)
+    assert (await client.post(f"/api/invoices/{inv_id}/send", headers=ha)).status_code == 200
+
+    resp = await client.put(f"/api/invoices/{inv_id}", json={"notes": "x"}, headers=ha)
+    assert resp.status_code == 409 and resp.json()["detail"] == "Sent invoices can't be edited"
+    resp = await client.delete(f"/api/invoices/{inv_id}", headers=ha)
+    assert resp.status_code == 409 and resp.json()["detail"] == "Sent invoices can't be deleted"
+    assert (await client.get(f"/api/invoices/{inv_id}", headers=ha)).status_code == 200
+
+
+async def test_delete_draft_and_approved(client, db, uploads):
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    draft_id = await _draft(client, ha, c.id)
+    approved_id = (await client.post("/api/invoices", json={**_invoice_body(c.id), "due_date": "2027-01-15"},
+                                     headers=ha)).json()["id"]
+    await client.post(f"/api/invoices/{approved_id}/approve", headers=ha)
+    pdf = uploads / "invoices" / f"{approved_id}.pdf"
+    assert pdf.exists()
+
+    _, hb = await _contractor(db)
+    assert (await client.delete(f"/api/invoices/{draft_id}", headers=hb)).status_code == 404
+
+    for inv_id in (draft_id, approved_id):
+        assert (await client.delete(f"/api/invoices/{inv_id}", headers=ha)).status_code == 204
+        assert (await client.get(f"/api/invoices/{inv_id}", headers=ha)).status_code == 404
+    assert not pdf.exists()
+    assert (await db.scalar(text(f"SELECT count(*) FROM line_items WHERE invoice_id IN ({draft_id}, {approved_id})"))) == 0
+    assert (await client.get("/api/invoices", headers=ha)).json() == []
+
+
+async def test_deleted_number_is_not_reused(client, db):
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    ids = []
+    for day in ("10", "11", "12"):
+        resp = await client.post("/api/invoices", json={**_invoice_body(c.id), "due_date": f"2027-01-{day}"}, headers=ha)
+        ids.append(resp.json()["id"])
+    await client.delete(f"/api/invoices/{ids[1]}", headers=ha)  # INV-0002
+    await client.delete(f"/api/invoices/{ids[2]}", headers=ha)  # INV-0003, the highest
+    resp = await client.post("/api/invoices", json=_invoice_body(c.id), headers=ha)
+    assert resp.status_code == 201 and resp.json()["invoice_number"] == "INV-0004"
+
+
+async def test_recurring_copies_wire_and_skips_deleted_period(client, db):
+    await _only_new_schedules_due(db)
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a, wire_details=WIRE)
+    s = (await client.post("/api/recurring-schedules",
+                           json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)).json()
+    engine = create_async_engine(URL, poolclass=pool.NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        assert await generate_due(sessions, datetime(2027, 3, 2)) == 1  # February
+        feb = (await client.get("/api/invoices", headers=ha)).json()[0]
+        assert (await client.get(f"/api/invoices/{feb['id']}", headers=ha)).json()["wire_details"] == {
+            **WIRE, "payment_reference": None}
+        assert (await client.delete(f"/api/invoices/{feb['id']}", headers=ha)).status_code == 204
+        # March's run copies January and bills March, not the deleted February.
+        assert await generate_due(sessions, datetime(2027, 4, 2)) == 1
+    finally:
+        await engine.dispose()
+    periods = [r.billing_period_start for r in await db.scalars(
+        select(Invoice).where(Invoice.recurring_schedule_id == s["id"]).order_by(Invoice.billing_period_start)
+        .execution_options(populate_existing=True))]
+    assert periods == [date(2027, 1, 1), date(2027, 3, 1)]
+
+
+async def test_schedule_with_no_invoices_left_pauses(client, db):
+    await _only_new_schedules_due(db)
+    a, ha = await _contractor(db)
+    inv_id = await _recurring_source(client, db, ha, a)
+    s = (await client.post("/api/recurring-schedules",
+                           json={"invoice_id": inv_id, "interval_months": 1}, headers=ha)).json()
+    assert (await client.delete(f"/api/invoices/{inv_id}", headers=ha)).status_code == 204
+    engine = create_async_engine(URL, poolclass=pool.NullPool)
+    try:
+        assert await generate_due(async_sessionmaker(engine, expire_on_commit=False), datetime(2027, 4, 2)) == 0
+    finally:
+        await engine.dispose()
+    sched = (await client.get("/api/recurring-schedules", headers=ha)).json()
+    assert [(x["id"], x["is_active"]) for x in sched] == [(s["id"], False)]

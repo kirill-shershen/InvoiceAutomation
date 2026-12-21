@@ -76,7 +76,17 @@ export async function mockApi(page: Page, opts: MockOptions = {}) {
     }
     if (path === "/api/invoices") return json(200, invoices);
     let m = path.match(/^\/api\/invoices\/(\d+)$/);
-    if (m) return byId(m[1]) ? json(200, byId(m[1])) : json(404, { detail: "Invoice not found" });
+    if (m && !byId(m[1])) return json(404, { detail: "Invoice not found" });
+    if (m && method === "PUT") {
+      const { line_items, ...rest } = body as Record<string, unknown>;
+      Object.assign(byId(m[1])!, rest, line_items ? { line_items } : {});
+      return json(200, byId(m[1]));
+    }
+    if (m && method === "DELETE") {
+      invoices.splice(invoices.indexOf(byId(m[1])!), 1);
+      return route.fulfill({ status: 204 });
+    }
+    if (m) return json(200, byId(m[1]));
     m = path.match(/^\/api\/invoices\/(\d+)\/approve$/);
     if (m) { Object.assign(byId(m[1])!, { status: "approved" }); return json(200, byId(m[1])); }
     m = path.match(/^\/api\/invoices\/(\d+)\/send$/);

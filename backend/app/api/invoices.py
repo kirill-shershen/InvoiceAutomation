@@ -5,10 +5,10 @@ from datetime import date, datetime
 from email.message import EmailMessage
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -48,6 +48,26 @@ class LineItemOut(BaseModel):
     line_total: float
 
 
+class WireDetails(BaseModel):
+    """Where the Customer wires the money. Every field is optional free text."""
+    beneficiary_name: str | None = Field(None, max_length=255)
+    beneficiary_address: str | None = Field(None, max_length=500)
+    bank_name: str | None = Field(None, max_length=255)
+    bank_address: str | None = Field(None, max_length=500)
+    account_number: str | None = Field(None, max_length=64)  # account number or IBAN
+    swift_bic: str | None = Field(None, max_length=11)
+    routing_number: str | None = Field(None, max_length=9)  # ABA
+    payment_reference: str | None = Field(None, max_length=255)
+
+
+def _wire_json(w: WireDetails | None) -> dict | None:
+    """Trimmed non-empty fields, or None when nothing is filled in."""
+    if w is None:
+        return None
+    d = {k: v.strip() for k, v in w.model_dump().items() if v and v.strip()}
+    return d or None
+
+
 class InvoiceCreate(BaseModel):
     customer_id: int
     document_id: int | None = None
@@ -58,6 +78,7 @@ class InvoiceCreate(BaseModel):
     due_date: date
     currency: str = "USD"
     notes: str | None = None
+    wire_details: WireDetails | None = None
     line_items: list[LineItemIn]
 
 
@@ -70,6 +91,7 @@ class InvoiceUpdate(BaseModel):
     due_date: date | None = None
     currency: str | None = None
     notes: str | None = None
+    wire_details: WireDetails | None = None
     line_items: list[LineItemIn] | None = None
 
 
@@ -87,6 +109,7 @@ class InvoiceOut(BaseModel):
     due_date: date
     currency: str
     notes: str | None
+    wire_details: WireDetails | None
     total_amount: float
     line_items: list[LineItemOut]
     sent_at: datetime | None
@@ -181,11 +204,13 @@ async def _check_duplicate(db: AsyncSession, inv: Invoice) -> None:
 
 
 async def next_invoice_number(db: AsyncSession, contractor_id: int) -> str:
-    # ponytail: sequential counter, switch to a gapless sequence if concurrency matters
-    count = await db.scalar(
-        select(func.count()).select_from(Invoice).where(Invoice.contractor_id == contractor_id)
+    """Bump the Contractor's counter. It never goes down, so a deleted Invoice's number is never reused,
+    and the row lock the UPDATE takes keeps two concurrent saves from getting the same number."""
+    seq = await db.scalar(
+        update(Contractor).where(Contractor.id == contractor_id)
+        .values(invoice_seq=Contractor.invoice_seq + 1).returning(Contractor.invoice_seq)
     )
-    return f"INV-{(count or 0) + 1:04d}"
+    return f"INV-{seq:04d}"
 
 
 def _invoice_out(inv: Invoice) -> InvoiceOut:
@@ -203,6 +228,7 @@ def _invoice_out(inv: Invoice) -> InvoiceOut:
         due_date=inv.due_date,
         currency=inv.currency,
         notes=inv.notes,
+        wire_details=inv.wire_details,
         total_amount=float(inv.total_amount),
         line_items=[
             LineItemOut(
@@ -252,6 +278,7 @@ async def create_invoice(
         due_date=body.due_date,
         currency=body.currency,
         notes=body.notes,
+        wire_details=_wire_json(body.wire_details),
         total_amount=total,
     )
     await _check_duplicate(db, invoice)  # before db.add, so autoflush doesn't match it to itself
@@ -334,22 +361,28 @@ async def update_invoice(
     contractor: Contractor = Depends(get_current_contractor),
     db: AsyncSession = Depends(get_db),
 ):
-    invoice = await _get_owned_invoice(invoice_id, contractor, db)
-    if invoice.status != InvoiceStatus.DRAFT:
-        raise HTTPException(409, "Only draft invoices can be updated")
+    invoice = await _get_owned_invoice(invoice_id, contractor, db, lock=True)
+    if invoice.status == InvoiceStatus.SENT:
+        raise HTTPException(409, "Sent invoices can't be edited")
 
-    if body.customer_id is not None or body.template_id is not None:
+    sent = body.model_fields_set
+    if body.customer_id is not None or "template_id" in sent:
         await _check_refs(
             body.customer_id if body.customer_id is not None else invoice.customer_id,
-            body.template_id if body.template_id is not None else invoice.template_id,
+            body.template_id if "template_id" in sent else invoice.template_id,
             contractor, db,
         )
 
-    for field in ("customer_id", "template_id", "billing_period_start", "billing_period_end",
-                  "issue_date", "due_date", "currency", "notes"):
+    # Required fields change only when given; optional ones also clear when sent as null.
+    for field in ("customer_id", "issue_date", "due_date", "currency"):
         val = getattr(body, field)
         if val is not None:
             setattr(invoice, field, val)
+    for field in ("template_id", "billing_period_start", "billing_period_end", "notes"):
+        if field in sent:
+            setattr(invoice, field, getattr(body, field))
+    if "wire_details" in sent:
+        invoice.wire_details = _wire_json(body.wire_details)
 
     if body.line_items is not None:
         for li in invoice.line_items:
@@ -361,9 +394,34 @@ async def update_invoice(
         invoice.total_amount = total
 
     await _check_duplicate(db, invoice)
+    if invoice.status == InvoiceStatus.APPROVED:
+        # Keep the PDF in step with the edit; the Invoice stays Approved.
+        await db.flush()
+        invoice = await _get_owned_invoice(invoice_id, contractor, db)
+        _render_pdf(invoice)
     await db.commit()
     invoice = await _get_owned_invoice(invoice_id, contractor, db)
     return _invoice_out(invoice)
+
+
+@router.delete("/{invoice_id}", status_code=204)
+async def delete_invoice(
+    invoice_id: int,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    # Row lock so a concurrent Send either finishes first (then this refuses) or waits and 404s.
+    invoice = await _get_owned_invoice(invoice_id, contractor, db, lock=True)
+    if invoice.status == InvoiceStatus.SENT:
+        raise HTTPException(409, "Sent invoices can't be deleted")
+    pdf_path = invoice.pdf_path
+    await db.delete(invoice)  # line items go with it (cascade)
+    await db.commit()
+    if pdf_path:
+        Path(pdf_path).unlink(missing_ok=True)
+    log.info("Invoice deleted: invoice_id=%s number=%s contractor_id=%s",
+             invoice_id, invoice.invoice_number, contractor.id)
+    return Response(status_code=204)
 
 
 def _render_pdf(invoice: Invoice) -> None:

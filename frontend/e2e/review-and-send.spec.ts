@@ -75,7 +75,7 @@ test("a failed send keeps the invoice Approved and offers Try again", async ({ p
 test("no screen scrolls sideways at 390 px", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockApi(page, { invoices: [invoice(44, "draft"), invoice(42, "approved")] });
-  for (const path of ["/invoices", "/upload", "/invoices/new", "/invoices/42", "/invoices/44/edit", "/documents", "/recurring"]) {
+  for (const path of ["/invoices", "/upload", "/invoices/new", "/invoices/42", "/invoices/44/edit", "/invoices/42/edit", "/documents", "/recurring"]) {
     await page.goto(path);
     await page.locator("main h1").waitFor();
     await page.waitForLoadState("networkidle");

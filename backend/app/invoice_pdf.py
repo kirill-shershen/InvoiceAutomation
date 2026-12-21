@@ -20,6 +20,22 @@ def _lines(value, labels: bool = False) -> list[str]:
     return [str(value)]
 
 
+WIRE_LABELS = {
+    "beneficiary_name": "Beneficiary",
+    "beneficiary_address": "Beneficiary address",
+    "bank_name": "Bank",
+    "bank_address": "Bank address",
+    "account_number": "Account / IBAN",
+    "swift_bic": "SWIFT/BIC",
+    "routing_number": "Routing (ABA)",
+    "payment_reference": "Reference",
+}
+
+
+def wire_lines(wire: dict | None) -> list[str]:
+    return [f"{label}: {wire[k]}" for k, label in WIRE_LABELS.items() if wire and wire.get(k)]
+
+
 def render_invoice_pdf(invoice: Invoice) -> bytes:
     pdf = FPDF()
     pdf.add_page()
@@ -72,6 +88,9 @@ def render_invoice_pdf(invoice: Invoice) -> bytes:
     pdf.cell(0, 8, clean(f"Total: {float(invoice.total_amount):,.2f} {invoice.currency}"),
              align="R", new_x="LMARGIN", new_y="NEXT")
 
-    block("Payment", _lines(bank, labels=True) + [f"Terms: {t}" for t in _lines(static.get("payment_terms"))])
+    # Invoices saved before wire details existed fall back to the Template's extracted bank details.
+    wire = wire_lines(invoice.wire_details) or _lines(bank, labels=True)
+    block("Wire details", wire)
+    block("Payment terms", _lines(static.get("payment_terms")))
     block("Notes", _lines(invoice.notes))
     return bytes(pdf.output())
