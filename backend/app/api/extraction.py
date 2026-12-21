@@ -28,6 +28,9 @@ Return ONLY a JSON object (no markdown, no explanation) with these fields:
 - payment_terms: the payment terms (e.g. "Net 30")
 - contract_reference: any contract or SOW reference number
 - currency: 3-letter currency code
+- issue_date, due_date: the invoice's issue and due dates, as YYYY-MM-DD
+- billing_period_start, billing_period_end: the period the invoice bills for, as YYYY-MM-DD
+- notes: any free-text note printed on the invoice
 - field_classification: { static: [...field names...], dynamic: [...field names...] }
   static = same across invoices for this customer (sender, customer, payment_terms, bank_details)
   dynamic = changes each billing period (line_items, service_description, dates)
@@ -97,7 +100,10 @@ async def extract_document(
         select(Extraction).where(Extraction.document_id == document_id)
     )
     if existing:
-        raise HTTPException(409, "Extraction already exists")
+        if existing.status != ExtractionStatus.FAILED.value:
+            raise HTTPException(409, "Extraction already exists")
+        await db.delete(existing)  # retry: keeps one Extraction per Document
+        await db.flush()
 
     file_path = Path(settings.upload_dir) / doc.storage_path
     try:
@@ -216,6 +222,24 @@ def _template_line_items(items) -> list[dict]:
     ]
 
 
+def template_from_extraction(data: dict, customer_id: int, line_items=None, currency=None) -> Template:
+    """Template from an Extraction's static fields; line_items/currency override the extracted ones."""
+    static_fields = {}
+    for key in ("sender", "customer", "payment_terms", "bank_details", "contract_reference"):
+        if key in data:
+            static_fields[key] = data[key]
+    static_fields["line_items"] = _template_line_items(
+        data.get("line_items") if line_items is None else line_items)
+    currency = data.get("currency") if currency is None else currency
+    if isinstance(currency, str) and len(currency.strip()) == 3:
+        static_fields["currency"] = currency.strip().upper()
+    return Template(
+        customer_id=customer_id,
+        name=str(data.get("service_description") or "Untitled")[:255],
+        static_fields=static_fields,
+    )
+
+
 class ApproveOut(BaseModel):
     extraction: ExtractionOut
     customer_id: int
@@ -260,20 +284,7 @@ async def approve_extraction(
         db.add(customer)
         await db.flush()
 
-    static_fields = {}
-    for key in ("sender", "customer", "payment_terms", "bank_details", "contract_reference"):
-        if key in data:
-            static_fields[key] = data[key]
-    static_fields["line_items"] = _template_line_items(data.get("line_items"))
-    currency = data.get("currency")
-    if isinstance(currency, str) and len(currency.strip()) == 3:
-        static_fields["currency"] = currency.strip().upper()
-
-    template = Template(
-        customer_id=customer.id,
-        name=str(data.get("service_description") or "Untitled")[:255],
-        static_fields=static_fields,
-    )
+    template = template_from_extraction(data, customer.id)
     db.add(template)
 
     extraction.status = ExtractionStatus.APPROVED.value

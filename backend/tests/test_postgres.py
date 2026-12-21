@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import pool, select, text
+from sqlalchemy import func, pool, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
@@ -390,3 +390,115 @@ async def test_duplicate_customer_period_amount(client, db):
     cust2 = await _customer(db, c2)
     assert (await client.post("/api/invoices", json={**body, "customer_id": cust2.id},
                               headers=h2)).status_code == 201
+
+
+# CR-15: save an Invoice from an uploaded example as Approved.
+
+def _upload_body(customer_id, doc_id, **over):
+    return {**_invoice_body(customer_id), "document_id": doc_id, "currency": "EUR",
+            "billing_period_start": "2026-11-01", "billing_period_end": "2026-11-30",
+            "line_items": [{"description": "Dev", "quantity": 10, "unit_price": 50},
+                           {"description": "Ops", "quantity": 1, "unit_price": 200}], **over}
+
+
+async def test_create_from_document_approves(client, db, tmp_path, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    doc_id = await _pending(db, a, {"customer": {"name": "Cust"}, "bank_details": "IBAN1",
+                                    "service_description": "Consulting", "currency": "USD"})
+    resp = await client.post("/api/invoices", json=_upload_body(c.id, doc_id, template_id=999999), headers=ha)
+    assert resp.status_code == 201, resp.text
+    inv = resp.json()
+    assert inv["status"] == "approved"
+    assert (await client.get(f"/api/invoices/{inv['id']}/pdf", headers=ha)).content.startswith(b"%PDF")
+    t = await db.scalar(select(Template).where(Template.id == inv["template_id"]))
+    assert t.customer_id == c.id and t.name == "Consulting"
+    assert t.static_fields["bank_details"] == "IBAN1" and t.static_fields["currency"] == "EUR"
+    assert [li["description"] for li in t.static_fields["line_items"]] == ["Dev", "Ops"]
+    ext = await db.scalar(select(Extraction).where(Extraction.document_id == doc_id)
+                          .execution_options(populate_existing=True))
+    assert ext.status == ExtractionStatus.APPROVED.value and ext.approved_at is not None
+    # Same Document again: its Extraction is approved now.
+    again = await client.post("/api/invoices", json=_upload_body(c.id, doc_id, currency="USD"), headers=ha)
+    assert again.status_code == 409
+
+
+async def test_create_from_document_duplicate_writes_nothing(client, db, tmp_path, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    a, ha = await _contractor(db)
+    c = await _customer(db, a)
+    body = _upload_body(c.id, None)
+    del body["document_id"]
+    assert (await client.post("/api/invoices", json=body, headers=ha)).status_code == 201
+    doc_id = await _pending(db, a, {"customer": {"name": "Cust"}})
+    templates = await db.scalar(select(func.count()).select_from(Template).where(Template.customer_id == c.id))
+
+    resp = await client.post("/api/invoices", json=_upload_body(c.id, doc_id), headers=ha)
+    assert resp.status_code == 409
+    assert await db.scalar(select(func.count()).select_from(Invoice).where(Invoice.contractor_id == a.id)) == 1
+    assert await db.scalar(select(func.count()).select_from(Template).where(Template.customer_id == c.id)) == templates
+    status = await db.scalar(select(Extraction.status).where(Extraction.document_id == doc_id)
+                             .execution_options(populate_existing=True))
+    assert status == ExtractionStatus.PENDING.value
+
+
+async def test_create_from_foreign_document(client, db):
+    a, _ = await _contractor(db)
+    doc_id = await _pending(db, a, {"customer": {"name": "Cust"}})
+    b, hb = await _contractor(db)
+    cb = await _customer(db, b)
+    assert (await client.post("/api/invoices", json=_upload_body(cb.id, doc_id), headers=hb)).status_code == 404
+
+
+async def test_create_without_document_is_draft(client, db):
+    a, ha = await _contractor(db)
+    inv_id = await _draft(client, ha, (await _customer(db, a)).id)
+    assert (await client.get(f"/api/invoices/{inv_id}", headers=ha)).json()["status"] == "draft"
+
+
+async def test_retry_failed_extraction(client, db, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.api import extraction
+    a, ha = await _contractor(db)
+    doc_id = await _pending(db, a, None)
+    await db.execute(text(f"UPDATE extractions SET status = 'failed' WHERE document_id = {doc_id}"))
+    await db.commit()
+
+    monkeypatch.setattr(extraction, "_extract_text", lambda *_: "invoice text")
+    model = MagicMock()
+    model.AsyncAnthropic.return_value.messages.create = AsyncMock(
+        return_value=MagicMock(content=[MagicMock(text='{"due_date": "2026-12-30"}')]))
+    monkeypatch.setattr(extraction, "anthropic", model)
+
+    resp = await client.post(f"/api/documents/{doc_id}/extract", headers=ha)
+    assert resp.status_code == 201
+    assert resp.json()["status"] == "pending"
+    assert resp.json()["extracted_data"]["due_date"] == "2026-12-30"
+    assert await db.scalar(select(func.count()).select_from(Extraction)
+                           .where(Extraction.document_id == doc_id)) == 1
+    prompt = model.AsyncAnthropic.return_value.messages.create.call_args.kwargs["messages"][0]["content"]
+    for field in ("issue_date", "due_date", "billing_period_start", "billing_period_end", "notes"):
+        assert field in prompt
+    # A pending one is not re-run.
+    assert (await client.post(f"/api/documents/{doc_id}/extract", headers=ha)).status_code == 409
+
+
+async def test_add_customer(client, db):
+    a, ha = await _contractor(db)
+    await _customer(db, a, name="Acme Ltd")
+    resp = await client.post("/api/customers", json={"name": "  Beta GmbH ", "email": "b@x.com",
+                                                     "address": "Berlin"}, headers=ha)
+    assert resp.status_code == 201
+    assert resp.json()["name"] == "Beta GmbH" and resp.json()["address"] == "Berlin"
+    assert (await client.post("/api/customers", json={"name": " acme ltd "}, headers=ha)).status_code == 409
+    for bad in ("   ", "A" * 256):
+        assert (await client.post("/api/customers", json={"name": bad}, headers=ha)).status_code == 422
+    names = [c["name"] for c in (await client.get("/api/customers", headers=ha)).json()]
+    assert names == ["Acme Ltd", "Beta GmbH"]
+    # Another Contractor may have the same name.
+    _, hb = await _contractor(db)
+    assert (await client.post("/api/customers", json={"name": "Acme Ltd"}, headers=hb)).status_code == 201

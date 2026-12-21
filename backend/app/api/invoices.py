@@ -14,10 +14,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.auth import get_current_contractor
+from app.api.extraction import template_from_extraction
 from app.config import settings
 from app.database import get_db
 from app.invoice_pdf import render_invoice_pdf
-from app.models import Contractor, Customer, Invoice, InvoiceStatus, LineItem, Template
+from app.models import (
+    Contractor,
+    Customer,
+    Document,
+    Extraction,
+    ExtractionStatus,
+    Invoice,
+    InvoiceStatus,
+    LineItem,
+    Template,
+)
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
 log = logging.getLogger(__name__)
@@ -39,6 +50,7 @@ class LineItemOut(BaseModel):
 
 class InvoiceCreate(BaseModel):
     customer_id: int
+    document_id: int | None = None
     template_id: int | None = None
     billing_period_start: date | None = None
     billing_period_end: date | None = None
@@ -211,6 +223,18 @@ async def create_invoice(
     contractor: Contractor = Depends(get_current_contractor),
     db: AsyncSession = Depends(get_db),
 ):
+    extraction = None
+    if body.document_id is not None:
+        if not await db.scalar(select(Document.id).where(
+            Document.id == body.document_id, Document.contractor_id == contractor.id)):
+            raise HTTPException(404, "Document not found")
+        # Row lock so two Saves of the same upload can't both approve it.
+        extraction = await db.scalar(
+            select(Extraction).where(Extraction.document_id == body.document_id).with_for_update())
+        if not extraction or extraction.status != ExtractionStatus.PENDING.value:
+            raise HTTPException(409, "The document's extraction is not pending")
+        body.template_id = None
+
     await _check_refs(body.customer_id, body.template_id, contractor, db)
 
     invoice_number = await next_invoice_number(db, contractor.id)
@@ -231,6 +255,15 @@ async def create_invoice(
         total_amount=total,
     )
     await _check_duplicate(db, invoice)  # before db.add, so autoflush doesn't match it to itself
+    if extraction:
+        template = template_from_extraction(
+            extraction.extracted_data or {}, body.customer_id,
+            line_items=[li.model_dump() for li in body.line_items], currency=body.currency)
+        db.add(template)
+        await db.flush()
+        invoice.template_id = template.id
+        extraction.status = ExtractionStatus.APPROVED.value
+        extraction.approved_at = datetime.utcnow()
     db.add(invoice)
     try:
         await db.flush()
@@ -241,6 +274,12 @@ async def create_invoice(
     for li in line_items:
         li.invoice_id = invoice.id
         db.add(li)
+
+    if extraction:
+        await db.flush()
+        invoice = await _get_owned_invoice(invoice.id, contractor, db)
+        _render_pdf(invoice)
+        invoice.status = InvoiceStatus.APPROVED.value
 
     await db.commit()
     await db.refresh(invoice)
@@ -327,6 +366,13 @@ async def update_invoice(
     return _invoice_out(invoice)
 
 
+def _render_pdf(invoice: Invoice) -> None:
+    path = Path(settings.upload_dir) / "invoices" / f"{invoice.id}.pdf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(render_invoice_pdf(invoice))
+    invoice.pdf_path = str(path)
+
+
 @router.post("/{invoice_id}/approve", response_model=InvoiceOut)
 async def approve_invoice(
     invoice_id: int,
@@ -337,10 +383,7 @@ async def approve_invoice(
     if invoice.status != InvoiceStatus.DRAFT:
         raise HTTPException(409, "Only draft invoices can be approved")
 
-    path = Path(settings.upload_dir) / "invoices" / f"{invoice.id}.pdf"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(render_invoice_pdf(invoice))
-    invoice.pdf_path = str(path)
+    _render_pdf(invoice)
     invoice.status = InvoiceStatus.APPROVED.value
     await db.commit()
     return _invoice_out(await _get_owned_invoice(invoice_id, contractor, db))

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_contractor
@@ -15,6 +15,12 @@ class CustomerOut(BaseModel):
     name: str
     email: str
     address: str | None
+
+
+class CustomerCreate(BaseModel):
+    name: str
+    email: str = ""
+    address: str | None = None
 
 
 class TemplateOut(BaseModel):
@@ -37,6 +43,28 @@ async def list_customers(
         CustomerOut(id=c.id, name=c.name, email=c.email, address=c.address)
         for c in result.scalars()
     ]
+
+
+@router.post("/customers", response_model=CustomerOut, status_code=201)
+async def create_customer(
+    body: CustomerCreate,
+    contractor: Contractor = Depends(get_current_contractor),
+    db: AsyncSession = Depends(get_db),
+):
+    name = body.name.strip()
+    if not 1 <= len(name) <= 255:
+        raise HTTPException(422, "Customer name must be 1 to 255 characters")
+    # ponytail: app-level check, two concurrent adds can both pass; add a unique index on lower(trim(name)) if that bites
+    if await db.scalar(select(Customer.id).where(
+        Customer.contractor_id == contractor.id,
+        func.lower(func.trim(Customer.name)) == name.lower(),
+    )):
+        raise HTTPException(409, f"Customer {name} already exists")
+    c = Customer(contractor_id=contractor.id, name=name, email=body.email.strip(),
+                 address=(body.address or "").strip() or None)
+    db.add(c)
+    await db.commit()
+    return CustomerOut(id=c.id, name=c.name, email=c.email, address=c.address)
 
 
 @router.get("/templates", response_model=list[TemplateOut])
